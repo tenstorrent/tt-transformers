@@ -127,6 +127,16 @@ class LaneGroupExecutor:
     def terminal(self) -> bool:
         return self._terminal
 
+    # A data-parallel lane group keeps vLLM grammar on the host. A deferred
+    # decode holds one pending model body per executor, and the group has no
+    # payload that spans its lanes, so it never enables device grammar.
+    @property
+    def device_grammar_enabled(self) -> bool:
+        return False
+
+    def enable_device_grammar(self) -> None:
+        """Leave device grammar off: the lane group samples structured outputs on host."""
+
     def configure_paged_kv_cache(self, config: Any | Sequence[Any]) -> None:
         """Apply one shared or per-lane resolved KV-cache configuration."""
 
