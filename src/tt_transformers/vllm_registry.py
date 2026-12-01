@@ -201,6 +201,7 @@ class Qwen2ForCausalLM(_ArchitectureDispatcher):
 
 class Qwen3ForCausalLM(_ArchitectureDispatcher):
     architecture = "Qwen3ForCausalLM"
+    model_capabilities = {**_SHARED_CAPABILITIES, **_RUNTIME_GATED_CAPABILITIES}
     generators = (_entry("Qwen/Qwen3-32B", "qwen3_32b", "Qwen3_32BGenerator"),)
 
 
