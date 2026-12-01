@@ -1403,19 +1403,73 @@ def test_every_generator_forwards_the_device_grammar_contract(model, class_name)
     assert target.calls[-1][1]["can_sample_device_grammar"] is True
 
 
-@pytest.mark.host
-def test_a_lane_group_keeps_host_grammar_for_a_declaring_model():
-    """A data-parallel lane group reports grammar disabled, so the plugin keeps host grammar."""
+class _GrammarLane(_GrammarTarget):
+    """One data-parallel lane: grammar turns on only where its sampler can apply a mask."""
 
-    lanes = [_GrammarTarget(), _GrammarTarget()]
-    for lane in lanes:
-        lane.model = SimpleNamespace(config=SimpleNamespace(max_batch_size=2))
-    generator = Llama3Generator(LaneGroupExecutor(lanes), _adapter(request_state_fields=()))
+    def __init__(self, *, can_mask):
+        super().__init__()
+        self.can_mask = can_mask
+        self.device_grammar_enabled = False
+        self.model = SimpleNamespace(config=SimpleNamespace(max_batch_size=2))
+
+    def enable_device_grammar(self):
+        super().enable_device_grammar()
+        self.device_grammar_enabled = self.can_mask
+
+
+class _HostGrammarLlama3Generator(Llama3Generator):
+    model_capabilities = {**Llama3Generator.model_capabilities, "supports_device_grammar": False}
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("generator_class", "can_mask", "expected"),
+    [
+        pytest.param(Llama3Generator, (True, True), True, id="declared-every-lane"),
+        pytest.param(Llama3Generator, (True, False), False, id="declared-one-lane-off"),
+        pytest.param(_HostGrammarLlama3Generator, (True, True), False, id="not-declared"),
+    ],
+)
+def test_a_lane_group_reports_grammar_only_when_declared_and_every_lane_enables(generator_class, can_mask, expected):
+    """A lane group target serves device grammar only when the model declares it and
+    every lane's sampler can apply a mask; otherwise the plugin keeps host grammar."""
+
+    lanes = [_GrammarLane(can_mask=value) for value in can_mask]
+    generator = generator_class(LaneGroupExecutor(lanes), _adapter(request_state_fields=()))
+    declared = generator_class.model_capabilities["supports_device_grammar"]
 
     generator.enable_device_grammar()
 
-    assert generator.device_grammar_enabled is False
-    assert all(lane.calls == [] for lane in lanes)
+    assert generator.device_grammar_enabled is expected
+    assert [lane.calls for lane in lanes] == [[("enable_device_grammar", {})] if declared else []] * 2
+
+
+@pytest.mark.host
+def test_a_facade_over_a_lane_group_defers_and_samples_every_lane():
+    lanes = [_GrammarLane(can_mask=True), _GrammarLane(can_mask=True)]
+    generator = Llama3Generator(LaneGroupExecutor(lanes), _adapter(request_state_fields=()))
+    generator.enable_device_grammar()
+
+    payload = generator.decode_forward(
+        torch.arange(4, dtype=torch.long),
+        torch.zeros(4, dtype=torch.long),
+        torch.zeros((4, 2), dtype=torch.int32),
+        enable_trace=True,
+        read_from_device=False,
+        reload_inputs=False,
+        defer_device_sampling=True,
+    )
+    sampled = generator.sample_deferred_decode(payload, sampling_params={"temperature": [0.0, 0.1, 0.2, 0.3]})
+
+    assert sampled == ["tokens", "tokens"]
+    for lane_idx, lane in enumerate(lanes):
+        (_, deferred), (_, sample) = lane.calls[1:]
+        assert deferred["defer_device_sampling"] is True and deferred["sampling_params"] is None
+        assert deferred["tokens"].tolist() == [2 * lane_idx, 2 * lane_idx + 1]
+        assert deferred["execution"] == "traced-decode"
+        assert sample["payload"] == "payload"
+        assert sample["sampling_params"] == {"temperature": [0.0, 0.1, 0.2, 0.3][2 * lane_idx : 2 * lane_idx + 2]}
+        assert sample["grammar_bitmask"] is None
 
 
 @pytest.mark.host
