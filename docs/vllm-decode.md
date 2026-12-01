@@ -117,5 +117,12 @@ word, and `device_grammar_enabled` then reports `False`. Warmup with
 `can_sample_device_grammar=True` adds a grammar twin of every device-sampled
 decode case except logprobs ones. The twins share the model body trace but
 double the decode sampling-tail traces, so check that the device's
-`trace_region_size` still fits them. A data-parallel lane group keeps grammar
-on the host.
+`trace_region_size` still fits them.
+
+A data-parallel `LaneGroupExecutor` reports grammar enabled only when every
+lane does. Its deferred decode defers each lane on that lane's contiguous
+rows and returns one payload over the lane payloads. The mask has one row
+per global decode row, the lanes' `max_batch_size` rows in lane order, and
+each lane samples its own rows. The group checks the mask against every lane
+before any lane samples. Once it takes the pending payload, any failure is
+terminal for the whole group.
