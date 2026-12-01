@@ -10,7 +10,7 @@ All notable changes to this project will be documented here.
   runtime components, sampling, and twelve experimental model families.
 - Add reproducible package builds and CPython 3.10/3.12 host validation.
 - Add serialized Wormhole and Blackhole hardware qualification policy.
-- Require `ttnn==0.79.0`. Trace capture now acknowledges its allocations to
+- Require `ttnn==0.83.0`. Trace capture now acknowledges its allocations to
   ttnn's trace allocation tracker (tenstorrent/tt-metal#53735).
 - Rename the warmup override `trace_prefill_warmup_seq_lens` to
   `prefill_warmup_seq_lens`.
