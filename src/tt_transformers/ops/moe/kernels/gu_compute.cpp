@@ -83,10 +83,10 @@ void kernel_main() {
     constexpr uint32_t np = gu_layout::pairs<m>();
 
     constexpr bool transpose = false;
-    constexpr bool split_acc = true;
-    constexpr bool dense_packing = false;
+    // 64-row tiles in DEST, the second k-face accumulated apart and merged at the end of each custom_mm_block
+    constexpr auto layout = ckernel::CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t ct = m;  // one bank block's columns
-    custom_mm_block_init<transpose, split_acc, dense_packing>(cb_x, cb_w, cb_act, ct);
+    custom_mm_block_init<transpose, layout>(cb_x, cb_w, cb_act, ct);
 
 #ifdef EP_EXPERTS
     uint32_t num_slots = 0;  // this die's window of the top-k: the live slot count from BRISC
@@ -102,7 +102,7 @@ void kernel_main() {
         tile_regs_acquire();
         gu_layout::static_for<nb>([&](auto h) {
             cb_wait_front(cb_w, kt * m);
-            custom_mm_block<true>(cb_x, cb_w, 0, 0, decltype(h)::value * m, kt, m);
+            custom_mm_block<layout>(cb_x, cb_w, 0, 0, decltype(h)::value * m, kt, m);
             cb_pop_front(cb_w, kt * m);
         });
 
@@ -136,8 +136,8 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(cb_act, np);
 
-        custom_mm_block_init_short<transpose, split_acc, dense_packing>(cb_x, cb_w, cb_act, ct);
+        custom_mm_block_init_short<transpose, layout>(cb_x, cb_w, cb_act, ct);
     }
     cb_pop_front(cb_x, kt);
-    custom_mm_block_uninit<dense_packing>();
+    custom_mm_block_uninit<layout>(cb_act);
 }

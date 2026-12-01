@@ -228,10 +228,6 @@ def test_lm_head_construction_is_only_architecture_query():
 def _pure_dram_sharded_lm_head_config(
     *, grid, dim, num_devices, logical_width, physical_width, input_cores, dram_cores, per_core_n
 ):
-    # Upstream also sets num_workers_per_dram_bank on the program config; that keyword does not
-    # exist on MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig at the pinned ttnn. Nothing
-    # is lost: the admission check never reads it, and the reader count these cases exercise is
-    # carried by dram_cores.
     from tt_transformers.modules.lm_head.lm_head_1d import _create_dram_sharded_mem_config
 
     mesh = MagicMock()
