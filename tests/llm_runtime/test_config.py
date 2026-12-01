@@ -161,6 +161,78 @@ def test_page_table_layout_is_resolved_without_warmup_policy():
     assert layout.prefill_width == 168
 
 
+def _executor_layout(max_seq_len, *, chunk_cap=2048, physical_num_blocks=None):
+    # The executors bound the prefill chunk by max_seq_len before resolving.
+    return PageTableLayout.resolve(
+        block_size=32,
+        model_max_sequence_length=max_seq_len,
+        physical_num_blocks=physical_num_blocks
+        or runtime_config.fit_paged_kv_num_blocks(1, max_seq_len=max_seq_len, block_size=32),
+        max_prefill_chunk_size=min(chunk_cap, max_seq_len),
+    )
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("max_seq_len", "chunk_cap", "physical_num_blocks", "widths"),
+    [
+        (1024, 2048, 32, (32, 64, 32)),
+        (2048, 2048, 64, (64, 128, 64)),
+        (4096, 2048, 4096, (128, 192, 128)),  # the executors' default sequence length and chunk cap
+        (4096, 4096, 4096, (128, 256, 128)),
+        (1025, 2048, 40, (33, 72, 40)),
+        (1500, 2048, 48, (47, 96, 48)),  # 1500 is not a bucket: its longer prompts pad to 2048
+        (3000, 4096, 96, (94, 192, 96)),
+        (16384, 2048, 4096, (512, 576, 512)),
+    ],
+)
+def test_page_table_layout_from_1024_tokens_up_pads_by_the_chunk_bound(
+    max_seq_len, chunk_cap, physical_num_blocks, widths
+):
+    # Prefill program and trace signatures carry these widths, so an existing
+    # configuration must resolve exactly these.
+    layout = _executor_layout(max_seq_len, chunk_cap=chunk_cap, physical_num_blocks=physical_num_blocks)
+    assert (layout.raw_capacity_width, layout.prefill_width, layout.decode_width) == widths
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("block_size", [32, 64])
+@pytest.mark.parametrize("chunk_bound", [1024, 1025, 1500, 2047, 2048, 3000, 4096, 6144, 8192])
+def test_page_table_prefill_padding_is_the_chunk_bound_from_1024_tokens_up(block_size, chunk_bound):
+    layout = PageTableLayout.resolve(
+        block_size=block_size,
+        model_max_sequence_length=131072,
+        physical_num_blocks=131072 // block_size,
+        max_prefill_chunk_size=chunk_bound,
+    )
+    padding_blocks = -(-(chunk_bound - 1) // block_size)
+    assert layout.prefill_width == -(-(layout.raw_capacity_width + padding_blocks) // 8) * 8
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("max_seq_len", "widths"),
+    [
+        (64, (2, 8, 8)),
+        (128, (4, 8, 8)),
+        (160, (5, 40, 8)),
+        (500, (16, 48, 16)),
+        (512, (16, 48, 16)),
+        (768, (24, 56, 24)),
+        (1000, (32, 64, 32)),
+    ],
+)
+def test_page_table_layout_below_1024_tokens_holds_the_bucket_a_short_prompt_pads_to(max_seq_len, widths):
+    # Every prompt of 129 to 1024 uncached tokens pads to the 1024 bucket, so
+    # with max_seq_len below 1024 a prefill chunk can still run 1024 tokens
+    # from a cached block. Prompts of at most 128 tokens pad to 128.
+    layout = _executor_layout(max_seq_len)
+    assert (layout.raw_capacity_width, layout.prefill_width, layout.decode_width) == widths
+    bucket = 128 if max_seq_len <= 128 else 1024
+    servable_length = layout.raw_capacity_width * layout.block_size
+    assert layout.prefill_width * layout.block_size >= servable_length - layout.block_size + bucket
+
+
 @pytest.mark.host
 @pytest.mark.parametrize(
     ("max_seq_len", "physical_num_blocks", "decode_width"),

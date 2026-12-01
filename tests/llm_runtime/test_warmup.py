@@ -14,11 +14,11 @@ import pytest
 import torch
 from loguru import logger
 
-from tt_transformers.llm_runtime.config import PageTableLayout, TraceConfig, WarmupConfig
+from tt_transformers.llm_runtime.config import PageTableLayout, TraceConfig, WarmupConfig, fit_paged_kv_num_blocks
 from tt_transformers.llm_runtime.decode import DecodeRuntimeConfig
 from tt_transformers.llm_runtime.output_reader import OutputReader
 from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig
-from tt_transformers.llm_runtime.prefill.plan import _padded_prefill_length
+from tt_transformers.llm_runtime.prefill.plan import _padded_prefill_length, _plan_prefill_requests
 from tt_transformers.llm_runtime.program_compiler import CompiledProgram, OutputSpec, ProgramKey
 from tt_transformers.llm_runtime.warmup import (
     CoverageAlias,
@@ -1681,6 +1681,60 @@ def test_the_top_bucket_warms_a_prefix_cached_prompt_that_fits_beside_its_prefix
     assert int(cached_top[0]["page_table"].shape[-1]) == _SHORT_UNALIGNED_LAYOUT.raw_capacity_width
     assert _padded_prefill_length(1504 - 32) == 2048
     assert sorted(length for length in _uncached_prefill_lengths(eager) if length > 1024) == [1472, 1504]
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("max_seq_len", [256, 500, 512, 768])
+def test_every_warmup_prefill_plans_inside_the_page_table_below_1024_tokens(max_seq_len):
+    # The prefix-cached case at the 1024 bucket runs one cached block plus the
+    # rest of the servable length. That tail pads to 1024 tokens however short
+    # max_seq_len is, so the chunk ends 1024 tokens past the cached block.
+    layout = PageTableLayout.resolve(
+        block_size=32,
+        model_max_sequence_length=max_seq_len,
+        physical_num_blocks=fit_paged_kv_num_blocks(1, max_seq_len=max_seq_len, block_size=32),
+        max_prefill_chunk_size=min(2048, max_seq_len),
+    )
+    runtime = SimpleNamespace(
+        max_prefill_chunk_size=2048, max_seq_len=max_seq_len, trace_prefill_supported_seq_lens=(128,)
+    )
+    lengths = resolve_prefill_warmup_seq_lens(runtime, TraceConfig("decode_only"))
+    assert lengths == (128, 1024)
+    execution = RecordingExecution()
+    coordinator, *_ = make_coordinator(
+        trace_mode="decode_only",
+        sampling=False,
+        warmup_config=WarmupConfig(prefill_batch_sizes=(1,)),
+        sequence_lengths=lengths,
+        lane_capacity=1,
+        execution=execution,
+        page_table_layout=layout,
+    )
+
+    coordinator.warmup_prefill(enable_trace=False, **PREFILL_KWARGS)
+
+    servable_length = layout.raw_capacity_width * layout.block_size
+    assert (32, servable_length) in {
+        (0 if call["start_pos"] is None else int(call["start_pos"][0]), int(call["prompt_lens"][0]))
+        for call in execution.prefill_calls
+    }
+    for call in execution.prefill_calls:
+        # The arguments PrefillRuntime.prepare plans every prefill with.
+        (request,) = _plan_prefill_requests(
+            tokens=call["tokens"],
+            page_table=call["page_table"],
+            prompt_lens=call["prompt_lens"],
+            start_pos=call["start_pos"],
+            empty_slots=call["empty_slots"],
+            block_size=layout.block_size,
+            max_batch_size=1,
+            max_prefill_chunk_size=2048,
+            supports_batched_prefill=True,
+            max_actual_page_table_width=layout.raw_capacity_width,
+            canonical_page_table_width=layout.prefill_width,
+        )
+        last_chunk = request.chunks[-1]
+        assert last_chunk.chunk_start_idx + last_chunk.chunk_size <= layout.prefill_width * layout.block_size
 
 
 def _complete_trace_warmup(coordinator, *, trace_prefill):
