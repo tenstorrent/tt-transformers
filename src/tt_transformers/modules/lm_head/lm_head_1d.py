@@ -131,6 +131,7 @@ class LMHead1D(LightweightModule):
         x = _load_input_device_tensor(x, self.config)
         cfg = self.config
 
+        reservation = _reserve_concat_output(x, cfg)
         outputs = []
         for weight, pc, logical_width in zip(self.output_weights, cfg.program_configs, cfg.output_split_sizes):
             if pc is not None:
@@ -161,7 +162,10 @@ class LMHead1D(LightweightModule):
                 )
             outputs.append(output)
 
-        # Concatenate splits
+        # Concatenate splits. Releasing the reservation first lets concat place
+        # its output in the block the reservation held.
+        if reservation is not None:
+            ttnn.deallocate(reservation)
         output = ttnn.concat(outputs, dim=-1, memory_config=cfg.output_memcfg)
 
         return output
@@ -412,6 +416,30 @@ def _load_input_device_tensor(x: ttnn.Tensor | LazyWeight, config: LMHead1DConfi
         return resolved_x.get_device_weight()
     assert isinstance(x, ttnn.Tensor)
     return x
+
+
+def _reserve_concat_output(x: ttnn.Tensor, config: LMHead1DConfig) -> ttnn.Tensor | None:
+    """Hold L1 for the concatenated logits while the per-split outputs are allocated.
+
+    L1 buffers are placed from the top of each bank down. Without a reservation,
+    the per-split outputs take the highest free addresses and concat places the
+    logits below all of them, so once the splits are freed the logits sit lower
+    than they need to by at least the splits' combined size. A decode trace
+    keeps its logits allocated for its sampling tail, so that low placement
+    lasts for the life of the trace and caps the static circular buffers of
+    every later program. With Llama 3.1 8B on one Wormhole chip it is enough to
+    make the 512-row prefill MLP matmul fail with a circular-buffer clash.
+
+    The reservation has the concat output's exact spec. ``forward`` releases it
+    just before concat, which then gets the same block. A single split or a
+    sharded or DRAM output has nothing to reorder, so no reservation is made.
+    """
+
+    memcfg = config.output_memcfg
+    if len(config.output_split_sizes) < 2 or memcfg.buffer_type != ttnn.BufferType.L1 or memcfg.is_sharded():
+        return None
+    shape = ttnn.Shape([*list(x.shape)[:-1], sum(config.output_split_sizes)])
+    return ttnn.allocate_tensor_on_device(shape, config.lm_head_dtype, ttnn.TILE_LAYOUT, config.mesh_device, memcfg)
 
 
 # =============================================================================

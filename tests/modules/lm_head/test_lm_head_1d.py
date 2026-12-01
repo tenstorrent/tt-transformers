@@ -14,6 +14,7 @@ import math
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -27,6 +28,7 @@ from tt_transformers.modules.lazy_weight import LazyWeight
 from tt_transformers.modules.lm_head.lm_head_1d import (
     LMHead1D,
     LMHead1DConfig,
+    _reserve_concat_output,
     _validate_lm_head_program_configs,
     resolve_lm_head_1d_arch_config,
 )
@@ -321,6 +323,21 @@ def test_create_dram_sharded_mem_config():
     assert mc.is_sharded()
     assert mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     assert mc.buffer_type == ttnn.BufferType.DRAM
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    "split_sizes,memcfg",
+    [
+        pytest.param([42752], ttnn.L1_MEMORY_CONFIG, id="single-split"),
+        pytest.param([42752, 42752], ttnn.DRAM_MEMORY_CONFIG, id="dram-output"),
+        pytest.param([42752, 42752], ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, id="sharded-output"),
+    ],
+)
+def test_lm_head_reserves_concat_output_only_for_multi_split_l1_interleaved(split_sizes, memcfg):
+    """Only an L1-interleaved concat of several splits can land below its own inputs."""
+    config = SimpleNamespace(output_split_sizes=split_sizes, output_memcfg=memcfg)
+    assert _reserve_concat_output(MagicMock(), config) is None
 
 
 @pytest.mark.host
@@ -709,6 +726,72 @@ def test_lm_head_1d_wormhole_common_config_correctness_cache_and_timing(request,
         sum(timings_ms) / len(timings_ms),
         timings_ms,
     )
+
+
+@pytest.mark.device
+@pytest.mark.parametrize(
+    "ttnn_mesh_device",
+    [pytest.param((1, 1), id="1x1-3-splits"), pytest.param((1, 2), id="1x2-2-splits")],
+    indirect=True,
+)
+def test_lm_head_1d_multi_split_logits_take_the_highest_free_l1_block(ttnn_mesh_device):
+    """Multi-split logits must land where an equally sized L1 buffer would land before the forward.
+
+    L1 buffers are placed from the top of each bank down. If concat allocates the
+    logits while the per-split outputs are still live, the logits land below them
+    and, once the splits are freed, sit lower in L1 than necessary. A decode trace
+    keeps its logits allocated, so that placement caps the static circular buffers
+    of every later program: with Llama 3.1 8B on one Wormhole chip, the 512-row
+    prefill MLP matmul then fails with a circular-buffer clash. The vocabulary split
+    is Llama 3.1 8B's; the hidden size is reduced because it does not change the
+    output footprint.
+    """
+    torch.manual_seed(2026)
+    num_devices = ttnn_mesh_device.get_num_devices()
+    dim, vocab_size, max_columns_per_device, batch_rows = 256, 128256, 42752, 32
+    full_weight = torch.randn(vocab_size, dim, dtype=torch.bfloat16)
+    torch_input = torch.randn(1, 1, batch_rows, dim, dtype=torch.bfloat16)
+    splits = _prepare_lm_head_weights(full_weight, vocab_size, dim, num_devices, max_columns_per_device)
+    assert len(splits) >= 2
+
+    ttnn.SetDefaultDevice(ttnn_mesh_device)
+    try:
+        model = LMHead1D(output_weights=[LazyWeight(source=split, dtype=ttnn.bfloat8_b) for split in splits])
+        model.load_device_weights()
+        tt_input = ttnn.from_torch(
+            torch_input,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=ttnn_mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(ttnn_mesh_device),
+        )
+        cfg = model.config
+        assert cfg.output_memcfg.buffer_type == ttnn.BufferType.L1
+
+        probe = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, batch_rows, sum(cfg.output_split_sizes)]),
+            cfg.lm_head_dtype,
+            ttnn.TILE_LAYOUT,
+            ttnn_mesh_device,
+            cfg.output_memcfg,
+        )
+        expected_address = probe.buffer_address()
+        ttnn.deallocate(probe)
+
+        output = model.forward(tt_input)
+        ttnn.synchronize_device(ttnn_mesh_device)
+        assert output.buffer_address() == expected_address, (
+            f"logits allocated at L1 address {output.buffer_address()}, below the free block at {expected_address}"
+        )
+
+        reference = torch.nn.functional.linear(torch_input, full_weight)
+        actual = to_torch_auto_compose(output)[..., :vocab_size]
+        passing, pcc_message = comp_pcc(reference, actual, 0.999)
+        assert passing, f"LMHead1D PCC failed: {pcc_message}"
+        output.deallocate(True)
+    finally:
+        ttnn.SetDefaultDevice(None)
 
 
 # ============================================================================
