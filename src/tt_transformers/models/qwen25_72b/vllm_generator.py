@@ -78,6 +78,7 @@ class Qwen25_72BGenerator(VLLMGeneratorFacade):
         "max_device_top_k": 32,
         "accepts_trace_mode": True,
         "supports_chunked_prefill": True,
+        "supports_device_grammar": True,
         # The only supported geometry (T3K) serves on FABRIC_1D, the vLLM plugin's
         # default for it (vllm-tt-plugin #116); the model's Ring collectives run on
         # it, as TTTv1's do. Declared explicitly so the choice is a visible
