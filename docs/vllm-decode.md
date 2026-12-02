@@ -1,7 +1,7 @@
 # vLLM decode and trace lifecycle
 
-The model `vllm_generator.py` classes declare
-`decode_input_update_contract = 1`. They implement the TT plugin's
+The model `vllm_generator.py` classes inherit
+`decode_input_update_contract = 1` from the shared `VLLMGeneratorFacade`. They implement the TT plugin's
 [decode reload contract](https://github.com/tenstorrent/vllm-tt-plugin/blob/main/docs/DECODE_RELOAD_CONTRACT.md).
 Use a plugin that supports this contract. The vLLM boundary rejects the old
 `reset_batch` keyword. The standalone executor keeps its existing interface.
@@ -86,3 +86,43 @@ ordering and command handling with fake devices. It does not prove device
 accuracy or allocator safety. See the upstream
 [TraceCorrectness guide](https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/AdvancedPerformanceOptimizationsForModels/TraceCorrectness.md)
 for the device trace requirements.
+
+## Deferred device sampling (structured outputs)
+
+vLLM builds a structured-output request's allowed-token mask after it submits
+the step's forward. A generator that declares `supports_device_grammar`
+splits such a step in two:
+
+1. `decode_forward(..., defer_device_sampling=True, read_from_device=False)`
+   runs the model body and returns an opaque payload. It takes no
+   `sampling_params` and changes no sampler state. The step's reload
+   commands, slot remap and token histories travel in the payload.
+2. `sample_deferred_decode(payload, sampling_params, grammar_bitmask=...)`
+   validates the mask, stages it, applies the captured commands and samples
+   through the grammar tail. It returns what an immediate device-sampled
+   `decode_forward(..., read_from_device=False)` returns.
+
+Only one payload can be pending, and no other trace replays until it is
+sampled. A failure after the body ran latches the runtime, so the forward
+checks what it can first. Once traces are active, a body runs only when
+warmup compiled a grammar program for it, and a traced body only when a
+grammar tail for it was captured. A resident step also needs the tail that
+fed its inputs back to be a grammar tail. A `None` mask samples
+through the same grammar tail with every token allowed, so a steady
+continuation never switches tails without a reload.
+
+`enable_device_grammar()` allocates the mask buffer before warmup. It leaves
+the feature off when the sampler's vocab shards would split a 32-token mask
+word, and `device_grammar_enabled` then reports `False`. Warmup with
+`can_sample_device_grammar=True` adds a grammar twin of every device-sampled
+decode case except logprobs ones. The twins share the model body trace but
+double the decode sampling-tail traces, so check that the device's
+`trace_region_size` still fits them.
+
+A data-parallel `LaneGroupExecutor` reports grammar enabled only when every
+lane does. Its deferred decode defers each lane on that lane's contiguous
+rows and returns one payload over the lane payloads. The mask has one row
+per global decode row, the lanes' `max_batch_size` rows in lane order, and
+each lane samples its own rows. The group checks the mask against every lane
+before any lane samples. Once it takes the pending payload, any failure is
+terminal for the whole group.
