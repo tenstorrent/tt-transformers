@@ -579,7 +579,9 @@ class TraceCompiler:
         ``accepts_tail`` tells, from a tail's trace signature, whether that tail
         may sample this step. A failed tail is terminal, so the body runs only
         when a captured tail it accepts exists and, for a resident step, when
-        the tail that fed its inputs back is one it accepts.
+        the tail that fed its inputs back is one it accepts. Every tail of one
+        body shares that body's inputs, so a resident step admitted here may be
+        sampled by any of them: `replay_tail` does not check residency again.
         """
 
         self._ensure_live()
@@ -621,12 +623,12 @@ class TraceCompiler:
         self,
         program_key: ProgramKey,
         refresh_inputs: Callable[[TraceArtifact], None],
-        *,
-        reload_inputs: bool,
     ) -> Any:
         """Refresh a decode tail's sampling inputs and enqueue it after its pending body.
 
         The body already ran, so any failure here is terminal for this compiler.
+        Whether the body could keep resident inputs was settled by `replay_body`
+        before it ran; the tail refreshes only its own sampling inputs.
         """
 
         self._ensure_live()
@@ -645,9 +647,6 @@ class TraceCompiler:
                 raise RuntimeError(f"Trace key {trace_key.digest} has not been captured")
             if self._body_for_trace.get(trace_key) != body_key:
                 raise RuntimeError("Decode tail does not follow the pending body")
-            # Resident inputs are valid only for the tail that fed them back.
-            if not reload_inputs and self._previous_replay_keys["tail"] != trace_key:
-                raise RuntimeError("Decode trace requires reload_inputs=True to establish resident inputs")
             self._require_unchanged_program_cache("before replay")
             refresh_inputs(artifact)
             self._require_unchanged_program_cache("while refreshing replay inputs")

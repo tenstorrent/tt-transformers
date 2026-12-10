@@ -107,9 +107,11 @@ sampled. A failure after the body ran latches the runtime, so the forward
 checks what it can first. Once traces are active, a body runs only when
 warmup compiled a grammar program for it, and a traced body only when a
 grammar tail for it was captured. A resident step also needs the tail that
-fed its inputs back to be a grammar tail. A `None` mask samples
-through the same grammar tail with every token allowed, so a steady
-continuation never switches tails without a reload.
+fed its inputs back to be a grammar tail of the same body. Every tail of a
+body shares its inputs, so any grammar tail may then sample the step: a
+switch between greedy and top-k keeps the resident inputs. A `None` mask
+samples through a grammar tail with every token allowed, so a steady
+continuation never leaves the grammar tails.
 
 `enable_device_grammar()` allocates the mask buffer before warmup. It leaves
 the feature off when the sampler's vocab shards would split a 32-token mask

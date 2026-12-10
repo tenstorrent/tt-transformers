@@ -73,10 +73,10 @@ def _patch_backend(monkeypatch, events):
     monkeypatch.setattr(trace_compiler_module, "_trim_host_allocator", lambda: None)
 
 
-def _tail_plan(program, variant, *, body_variant=1):
+def _tail_plan(program, variant, *, body_variant=1, trace_signature=None):
     return TraceCapturePlan(
         program_key=program.key,
-        trace_signature=_Signature("tail", variant),
+        trace_signature=_Signature("tail", variant) if trace_signature is None else trace_signature,
         operation="decode",
         prepare_inputs=lambda body: ("tail", variant),
         capture=lambda persistent, logits: ("tokens", variant),
@@ -88,15 +88,15 @@ def _tail_plan(program, variant, *, body_variant=1):
     )
 
 
-def _captured(monkeypatch, events, bodies=(1, 1)):
+def _captured(monkeypatch, events, bodies=(1, 1), tail_signatures=(None, None)):
     """Two tails; with bodies=(1, 2) each has its own body. Trace ids: body 100, tails 101+."""
 
     _patch_backend(monkeypatch, events)
     compiler = ProgramCompiler("mesh", lambda: object())
     programs = [compiler.compile(_Signature("program", variant), lambda _: torch.zeros(1)) for variant in (1, 2)]
     trace = TraceCompiler(compiler)
-    for variant, (program, body) in enumerate(zip(programs, bodies), start=1):
-        trace.register_capture_plan(_tail_plan(program, variant, body_variant=body))
+    for variant, (program, body, signature) in enumerate(zip(programs, bodies, tail_signatures), start=1):
+        trace.register_capture_plan(_tail_plan(program, variant, body_variant=body, trace_signature=signature))
     trace.capture_all()
     events.clear()
     return trace, programs
@@ -113,11 +113,9 @@ def _body(trace, *, body=1, reload_inputs=True, refreshes=None, accepts_tail=lam
     )
 
 
-def _tail(trace, program, *, reload_inputs=True, refreshes=None):
+def _tail(trace, program, *, refreshes=None):
     return trace.replay_tail(
-        program.key,
-        lambda artifact: refreshes.append(("tail",)) if refreshes is not None else None,
-        reload_inputs=reload_inputs,
+        program.key, lambda artifact: refreshes.append(("tail",)) if refreshes is not None else None
     )
 
 
@@ -186,8 +184,9 @@ def test_a_tail_of_another_body_is_terminal(monkeypatch, expect_error):
 
 @pytest.mark.host
 def test_resident_deferred_steps_follow_the_switch_rule(monkeypatch, expect_error):
-    """A resident (reload_inputs=False) step must continue the body and tail that fed
-    its inputs back; a first step or a tail switch needs a reload."""
+    """A resident (reload_inputs=False) step must continue a body whose last tail fed
+    its inputs back; a first step or a body switch needs a reload. Every tail of the
+    body feeds back into the same inputs, so any of them may sample the resident step."""
 
     events, refreshes = [], []
     trace, programs = _captured(monkeypatch, events)
@@ -197,14 +196,22 @@ def test_resident_deferred_steps_follow_the_switch_rule(monkeypatch, expect_erro
     _body(trace, refreshes=refreshes)
     _tail(trace, programs[0])
     _body(trace, reload_inputs=False, refreshes=refreshes)
-    _tail(trace, programs[0], reload_inputs=False)
+    _tail(trace, programs[0])
     assert refreshes == [("body", True), ("body", False)]
 
+    events.clear()
     _body(trace, reload_inputs=False)
+    assert _tail(trace, programs[1]) == ("tokens", 2)
+    _body(trace, reload_inputs=False)
+    assert _tail(trace, programs[0]) == ("tokens", 1)
+    assert events == [("execute", 100), ("execute", 102), ("execute", 100), ("execute", 101)]
+
+    other_body, other_programs = _captured(monkeypatch, [], bodies=(1, 2))
+    _body(other_body, body=1)
+    _tail(other_body, other_programs[0])
     with expect_error(RuntimeError, "requires reload_inputs=True"):
-        _tail(trace, programs[1], reload_inputs=False)
-    with expect_error(RuntimeError, "previously failed"):
-        _body(trace)
+        _body(other_body, body=2, reload_inputs=False)
+    assert not other_body.body_pending
 
 
 @pytest.mark.host
@@ -254,7 +261,7 @@ def test_a_failed_tail_refresh_latches_the_compiler(monkeypatch, expect_error):
         raise RuntimeError("seed refresh failed")
 
     with expect_error(RuntimeError, "seed refresh failed"):
-        trace.replay_tail(programs[0].key, fail, reload_inputs=True)
+        trace.replay_tail(programs[0].key, fail)
     with expect_error(RuntimeError, "previously failed"):
         trace.replay(programs[0].key, lambda artifact, decision: None)
     assert events == [("execute", 100)]
@@ -488,8 +495,8 @@ def _traced_executor(monkeypatch, events, *, stage_error=None, prepared_requests
         refresh("body-artifact", SimpleNamespace(full=commands["reload_inputs"], page_table=False))
         return "logits"
 
-    def replay_tail(program_key, refresh, *, reload_inputs):
-        events.append(("replay_tail", reload_inputs))
+    def replay_tail(program_key, refresh):
+        events.append(("replay_tail",))
         refresh("tail-artifact")
         return "tokens"
 
@@ -519,7 +526,7 @@ def test_a_traced_deferred_step_validates_then_stages_the_mask_then_replays_the_
         ("validate_mask", "mask"),
         ("validate_submission", "full"),
         ("stage", "mask"),
-        ("replay_tail", False),
+        ("replay_tail",),
         ("refresh_sampling", "full"),
         ("submitted", "full"),
         ("consume", False),
@@ -631,6 +638,64 @@ def test_a_second_deferred_forward_before_sampling_raises(monkeypatch, expect_er
 
     with expect_error(RuntimeError, "is pending"):
         traced.defer_decode(**_request())
+
+
+def _grammar_tail_signature(sampling_path):
+    return DecodeTraceSignature(
+        batch_size=2, page_table_width=8, sampling_path=sampling_path, device_feedback=True, grammar_enabled=True
+    )
+
+
+@pytest.mark.host
+def test_a_resident_deferred_step_may_switch_to_another_grammar_tail(monkeypatch):
+    """vLLM-shaped: a greedy grammar step, then a resident step sampled with top-k that
+    reloads only its sampling parameters. The body admits it, so its tail must too:
+    a tail that refused it would fail after the body ran, which is terminal."""
+
+    events = []
+    trace, _ = _captured(
+        monkeypatch, events, tail_signatures=(_grammar_tail_signature("argmax"), _grammar_tail_signature("topk"))
+    )
+
+    def prepare(**kwargs):
+        return SimpleNamespace(
+            reload_inputs=kwargs.get("reload_inputs"),
+            reload_page_table=False,
+            sampling_params=kwargs["sampling_params"],
+        )
+
+    decode = _bare(
+        DecodeRuntime,
+        config=SimpleNamespace(position_feedback_capable=True),
+        prepare=prepare,
+        ensure_trace_safe=lambda: None,
+        body_signature=lambda prepared: _Signature("body", 1),
+        program_signature=lambda prepared: _Signature("program", 1 if prepared.sampling_params == "greedy" else 2),
+        refresh_trace_inputs=lambda artifact, prepared, decision: events.append(("inputs", decision.full)),
+        refresh_trace_sampling=lambda artifact, prepared: events.append(("sampling", prepared.sampling_params)),
+        validate_grammar_mask=lambda mask: None,
+        validate_submission=lambda prepared: None,
+        stage_grammar_mask=lambda mask: None,
+        note_submitted=lambda prepared: None,
+        consume=lambda result, *, read_from_device=True: result.value,
+        invalidate_after_failed_submission=lambda: events.append(("latched",)),
+    )
+    decode._pending_deferred = None
+    eager = EagerExecutor(prefill=_bare(PrefillRuntime), decode=decode, program_compiler=trace.program_compiler)
+    traced = TracedExecutor(eager=eager, trace_compiler=trace)
+
+    greedy = traced.defer_decode(**_request())
+    assert traced.sample_deferred_decode(greedy, sampling_params="greedy", grammar_bitmask="mask") == ("tokens", 1)
+    events.clear()
+
+    resident = traced.defer_decode(**_request(reload_inputs=False, reload_sampling_params=True))
+    assert traced.sample_deferred_decode(resident, sampling_params="topk", grammar_bitmask="mask") == ("tokens", 2)
+
+    assert events == [("inputs", False), ("execute", 100), ("sampling", "topk"), ("execute", 102)]
+    assert not decode.deferred_pending and not trace.body_pending
+    assert trace.previous_replay_keys["tail"] == TraceKey.from_signature(_grammar_tail_signature("topk"))
+    next_step = traced.defer_decode(**_request(reload_inputs=False))
+    assert traced.sample_deferred_decode(next_step, sampling_params="greedy", grammar_bitmask=None) == ("tokens", 1)
 
 
 # ---------------------------------------------------------------------------

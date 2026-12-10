@@ -932,9 +932,7 @@ class TracedExecutor:
             decode.validate_submission(prepared)
             decode.stage_grammar_mask(grammar_bitmask)
             output = self.trace_compiler.replay_tail(
-                program_key,
-                lambda artifact: decode.refresh_trace_sampling(artifact, prepared),
-                reload_inputs=prepared.reload_inputs is not False,
+                program_key, lambda artifact: decode.refresh_trace_sampling(artifact, prepared)
             )
         except BaseException as primary:
             decode.abandon_deferred(payload, primary)
