@@ -26,6 +26,8 @@ class DeviceGrammarExecutorMixin:
     decode_runtime: Any
     trace_compiler: Any
     config: Any
+    eager_execution: Any
+    traced_decode_execution: Any
 
     @property
     def device_grammar_enabled(self) -> bool:
@@ -59,17 +61,22 @@ class DeviceGrammarExecutorMixin:
         """Sample a deferred decode through ``grammar_bitmask``; return the device output.
 
         Returns what ``decode_forward(..., read_from_device=False)`` returns for a
-        device-sampled step. Any failure after validation leaves the executor
-        unusable.
+        device-sampled step. A payload deferred by another executor raises and
+        changes nothing, here or in that executor. Any failure after validation
+        leaves the executor unusable.
         """
 
         self._ensure_active()
         if sampling_params is None:
             raise ValueError("sample_deferred_decode requires sampling_params")
-        self._ensure_sampling_for(sampling_params)
-        owner = payload.owner if isinstance(payload, DeferredDecode) else None
-        if owner is None:
+        if not isinstance(payload, DeferredDecode):
             self.decode_runtime.take_deferred(payload)  # raises: not the pending payload
+        # The owning execution checks only that it owns the payload, so another
+        # executor's payload must be rejected before it is dispatched there.
+        owner = payload.owner
+        if owner is None or (owner is not self.eager_execution and owner is not self.traced_decode_execution):
+            raise RuntimeError("deferred decode payload was submitted through another executor")
+        self._ensure_sampling_for(sampling_params)
         return owner.sample_deferred_decode(payload, sampling_params=sampling_params, grammar_bitmask=grammar_bitmask)
 
     def _defer_decode(self, execution: Any, *, sampling_params: Any, read_from_device: bool, **request: Any) -> Any:

@@ -779,3 +779,79 @@ def test_deferred_decode_requires_enabled_grammar_and_no_sampling_now(expect_err
     )
     with expect_error(RuntimeError, "stale"):
         executor.sample_deferred_decode("not-a-payload", sampling_params="params")
+
+
+class _LaneExecutor(DeviceGrammarExecutorMixin):
+    """The grammar surface over real executions, wired as `ModelExecutor` wires it."""
+
+    def __init__(self, decode, eager, traced, events):
+        self.decode_runtime = decode
+        self.eager_execution = eager
+        self.traced_decode_execution = traced
+        self.events = events
+
+    def _ensure_active(self):
+        pass
+
+    def _ensure_sampling_for(self, sampling_params):
+        self.events.append(("ensure_sampling", sampling_params))
+
+
+def _eager_lane(monkeypatch):
+    events = []
+
+    def sample_deferred_eager(payload, prepared, mask):
+        events.append(("stage", mask))
+        return SimpleNamespace(value=("tokens", payload.logits))
+
+    decode = _bare(
+        DecodeRuntime,
+        prepare=lambda **kwargs: SimpleNamespace(reload_inputs=True),
+        ensure_trace_safe=lambda: None,
+        invoke_deferred_body=lambda forward: ("inputs", "logits"),
+        sample_deferred_eager=sample_deferred_eager,
+        consume=lambda result, *, read_from_device=True: result.value,
+        abandon_deferred=lambda payload, primary: events.append(("latched",)),
+    )
+    decode._pending_deferred = None
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh: None)
+    programs = ProgramCompiler("mesh", lambda: object())
+    eager = EagerExecutor(prefill=_bare(PrefillRuntime), decode=decode, program_compiler=programs)
+    return _LaneExecutor(decode, eager, None, events), eager
+
+
+def _traced_lane(monkeypatch):
+    events = []
+    traced, decode = _traced_executor(monkeypatch, events)
+    return _LaneExecutor(decode, traced.eager_executor, traced, events), traced
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("make_lane", [_eager_lane, _traced_lane], ids=["eager", "traced"])
+def test_a_payload_deferred_by_another_executor_is_rejected_and_stays_pending(monkeypatch, expect_error, make_lane):
+    """The owning execution only checks that it owns the payload, so the executor
+    must reject another executor's payload before dispatching it: otherwise it
+    samples the other executor's step with its own parameters and mask."""
+
+    first, first_execution = make_lane(monkeypatch)
+    second, second_execution = make_lane(monkeypatch)
+    first_payload = first_execution.defer_decode(**_request())
+    second_payload = second_execution.defer_decode(**_request())
+    first.events.clear()
+    second.events.clear()
+
+    with expect_error(RuntimeError, "submitted through another executor"):
+        second.sample_deferred_decode(first_payload, sampling_params="params", grammar_bitmask="second-mask")
+
+    assert first.events == [] and second.events == []
+    assert first.decode_runtime._pending_deferred is first_payload and not first_payload.consumed
+    assert second.decode_runtime._pending_deferred is second_payload and not second_payload.consumed
+    assert not first.decode_runtime._submission_failed and not second.decode_runtime._submission_failed
+
+    assert first.sample_deferred_decode(first_payload, sampling_params="params", grammar_bitmask="first-mask")
+    assert second.sample_deferred_decode(second_payload, sampling_params="params", grammar_bitmask="second-mask")
+
+    assert ("stage", "first-mask") in first.events and ("stage", "second-mask") not in first.events
+    assert ("stage", "second-mask") in second.events and ("stage", "first-mask") not in second.events
+    assert not any(event == ("latched",) for event in first.events + second.events)
+    assert not first.decode_runtime.deferred_pending and not second.decode_runtime.deferred_pending
