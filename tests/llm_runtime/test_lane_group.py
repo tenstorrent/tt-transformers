@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tt_transformers.llm_runtime.lane_group import LaneGroupExecutor
+from tt_transformers.llm_runtime.lane_group import LaneGroupDeferredDecode, LaneGroupExecutor
+from tt_transformers.sampling.grammar_bitmask import (
+    format_grammar_bitmask,
+    packed_grammar_width,
+    unpack_grammar_bitmask,
+)
 
 
 @dataclass(frozen=True)
@@ -340,6 +345,7 @@ _PUBLIC_SIGNATURES = {
         ("num_blocks", _KEYWORD_ONLY, _REQUIRED),
         ("can_sample_on_device", _KEYWORD_ONLY, _REQUIRED),
         ("enable_trace", _KEYWORD_ONLY, _REQUIRED),
+        ("can_sample_device_grammar", _KEYWORD_ONLY, False),
     ),
     "prefill_forward": (
         ("tokens", _POSITIONAL, _REQUIRED),
@@ -376,7 +382,14 @@ _PUBLIC_SIGNATURES = {
         ("reset_sampling_state", _KEYWORD_ONLY, False),
         ("read_from_device", _KEYWORD_ONLY, True),
         ("execution", _KEYWORD_ONLY, None),
+        ("defer_device_sampling", _KEYWORD_ONLY, False),
     ),
+    "sample_deferred_decode": (
+        ("payload", _POSITIONAL, _REQUIRED),
+        ("sampling_params", _KEYWORD_ONLY, _REQUIRED),
+        ("grammar_bitmask", _KEYWORD_ONLY, None),
+    ),
+    "enable_device_grammar": (),
     "read_decode_output": (
         ("tt_out", _POSITIONAL, _REQUIRED),
         ("async_read", _KEYWORD_ONLY, False),
@@ -1493,3 +1506,435 @@ def test_lane_decode_preserves_commands_and_rebases_each_remap(commands):
         assert calls[0]["slot_remap"].tolist() == [1, 0]
         assert calls[0]["sampling_params"] is None
     assert remap.tolist() == [1, 0, 3, 2]
+
+
+# ---------------------------------------------------------------------------
+# Device grammar: one deferred decode across the lanes, one mask split by lane
+# ---------------------------------------------------------------------------
+
+_VOCAB = 100  # four packed mask words; the last one holds 4 real tokens
+_PADDED_VOCAB = 128
+
+
+class _GrammarSampler:
+    """A lane sampler's mask check: the validator the real sampler runs at sample time."""
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+
+    def validate_grammar_bitmask(self, grammar_bitmask):
+        return format_grammar_bitmask(
+            grammar_bitmask,
+            vocab_size=_VOCAB,
+            padded_vocab_size=_PADDED_VOCAB,
+            max_batch_size=self.capacity,
+        )
+
+
+@dataclass(frozen=True)
+class _LaneTokens:
+    """A lane's device-sampled output; sampling takes the highest allowed token id."""
+
+    lane_idx: int
+    tokens: torch.Tensor
+
+
+class _GrammarLane(_Lane):
+    """A lane with the single-executor grammar surface: one pending body, consumed once."""
+
+    def __init__(self, lane_idx, *, capacity=2, can_mask=True):
+        super().__init__(lane_idx, capacity=capacity)
+        self.capacity = capacity
+        self.model.sampling = _GrammarSampler(capacity)
+        self.can_mask = can_mask
+        self.device_grammar_enabled = False
+        self.pending = None
+
+    def enable_device_grammar(self):
+        self._call("enable_grammar", {})
+        self.device_grammar_enabled = self.can_mask
+
+    def warmup_model_decode(
+        self,
+        *,
+        kv_cache,
+        max_batch_size,
+        num_blocks,
+        can_sample_on_device,
+        enable_trace,
+        can_sample_device_grammar=False,
+    ):
+        self._call(
+            "warmup_decode",
+            {
+                "kv_cache": kv_cache,
+                "max_batch_size": max_batch_size,
+                "num_blocks": num_blocks,
+                "can_sample_on_device": can_sample_on_device,
+                "enable_trace": enable_trace,
+                "can_sample_device_grammar": can_sample_device_grammar,
+            },
+        )
+
+    def decode_forward(self, tokens, start_pos, page_table, *, defer_device_sampling=False, **kwargs):
+        if not defer_device_sampling:
+            return super().decode_forward(tokens, start_pos, page_table, **kwargs)
+        self._call("defer", {"tokens": tokens, "start_pos": start_pos, "page_table": page_table, **kwargs})
+        assert self.pending is None, "a lane holds one pending body"
+        self.pending = SimpleNamespace(lane_idx=self.lane_idx)
+        return self.pending
+
+    def sample_deferred_decode(self, payload, *, sampling_params, grammar_bitmask=None):
+        self._call(
+            "sample",
+            {"payload": payload, "sampling_params": sampling_params, "grammar_bitmask": grammar_bitmask},
+        )
+        assert payload is self.pending
+        self.pending = None
+        if grammar_bitmask is None:
+            allowed = torch.ones((self.capacity, _VOCAB), dtype=torch.bool)
+        else:
+            allowed = unpack_grammar_bitmask(grammar_bitmask, _VOCAB)
+        tokens = torch.tensor([int(torch.nonzero(row).max()) for row in allowed], dtype=torch.int64)
+        return _LaneTokens(self.lane_idx, tokens)
+
+    def read_decode_output(self, tt_out, *, async_read=False):
+        self._call("read", {"tt_out": tt_out, "async_read": async_read})
+        host = tt_out.tokens.clone()
+        return (host, [f"event-{self.lane_idx}"]) if async_read else host
+
+    def process_decode_output_host(self, tt_out, *, is_tokens=False):
+        self._call("process", {"tt_out": tt_out, "is_tokens": is_tokens})
+        tokens = tt_out.tokens if isinstance(tt_out, _LaneTokens) else tt_out
+        return tokens.to(torch.int64), None
+
+
+def _grammar_group(*lane_options):
+    lanes = [_GrammarLane(lane_idx, **options) for lane_idx, options in enumerate(lane_options or ({}, {}))]
+    group = LaneGroupExecutor(lanes)
+    group.enable_device_grammar()
+    for lane in lanes:
+        lane.calls.clear()
+    return lanes, group
+
+
+def _grammar_mask(allowed, rows=4):
+    width = packed_grammar_width(_VOCAB)
+    mask = torch.full((rows, width), -1, dtype=torch.int32)
+    for row, token_ids in allowed.items():
+        words = torch.zeros(width, dtype=torch.int64)
+        for token_id in token_ids:
+            words[token_id // 32] |= 1 << (token_id % 32)
+        mask[row] = words.to(torch.int32)
+    return mask
+
+
+def _greedy(rows=4, **overrides):
+    values = {
+        "temperature": [0.0] * rows,
+        "top_k": torch.ones(rows, dtype=torch.int64),
+        "top_p": [1.0] * rows,
+        "presence_penalty": [0.0] * rows,
+        "frequency_penalty": [0.0] * rows,
+        "repetition_penalty": [1.0] * rows,
+        "seed": [None] * rows,
+        "enable_log_probs": [False] * rows,
+        "num_logprobs": [0] * rows,
+    }
+    values.update(overrides)
+    return _StatefulSamplingParams(**values)
+
+
+def _defer(group, **commands):
+    rows = group.max_batch_size
+    return group.decode_forward(
+        torch.arange(10, 10 + rows),
+        torch.arange(1, 1 + rows),
+        torch.arange(rows, dtype=torch.int32).view(rows, 1),
+        read_from_device=False,
+        defer_device_sampling=True,
+        **commands,
+    )
+
+
+def _calls(lane, method):
+    return [kwargs for name, kwargs in lane.calls if name == method]
+
+
+@pytest.mark.host
+def test_grammar_is_enabled_only_when_every_lane_enables_it(expect_error):
+    lanes = [_GrammarLane(0), _GrammarLane(1, can_mask=False)]
+    group = LaneGroupExecutor(lanes)
+    assert not group.device_grammar_enabled
+
+    group.enable_device_grammar()
+
+    assert [len(_calls(lane, "enable_grammar")) for lane in lanes] == [1, 1]
+    assert [lane.device_grammar_enabled for lane in lanes] == [True, False]
+    assert not group.device_grammar_enabled
+    with expect_error(RuntimeError, r"requires enable_device_grammar\(\) on every DP lane"):
+        _defer(group)
+    assert [_calls(lane, "defer") for lane in lanes] == [[], []]
+    assert not group.terminal
+
+    lanes, group = _grammar_group()
+    assert group.device_grammar_enabled
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("request_kwargs", "message"),
+    [
+        ({"sampling_params": _greedy()}, "takes no sampling_params"),
+        ({"read_from_device": True}, "requires read_from_device=False"),
+    ],
+)
+def test_a_deferred_forward_takes_no_sampling_now_and_rejects_before_any_lane(request_kwargs, message, expect_error):
+    lanes, group = _grammar_group()
+    rows = group.max_batch_size
+    kwargs = {"read_from_device": False, **request_kwargs}
+
+    with expect_error(ValueError, message):
+        group.decode_forward(
+            torch.arange(rows),
+            torch.arange(rows),
+            torch.zeros((rows, 1), dtype=torch.int32),
+            defer_device_sampling=True,
+            **kwargs,
+        )
+
+    assert [lane.calls for lane in lanes] == [[], []]
+    assert not group.terminal
+
+
+@pytest.mark.host
+def test_a_deferred_forward_defers_each_lane_on_its_contiguous_slice():
+    lanes, group = _grammar_group()
+
+    payload = _defer(
+        group,
+        slot_remap=torch.tensor([1, 0, 3, 2]),
+        prompt_tokens=torch.tensor([[100], [101], [102], [103]]),
+        output_tokens=[[200], [201], [202], [203]],
+        kv_cache=["kv-0", "kv-1"],
+        execution=["trace-0", "trace-1"],
+        reload_inputs=True,
+        reset_sampling_state=True,
+    )
+
+    assert isinstance(payload, LaneGroupDeferredDecode)
+    assert payload.group is group
+    assert payload.lane_payloads == (lanes[0].pending, lanes[1].pending)
+    for lane_idx, lane in enumerate(lanes):
+        [deferred] = _calls(lane, "defer")
+        rows = slice(2 * lane_idx, 2 * lane_idx + 2)
+        assert deferred["tokens"].tolist() == list(range(10, 14))[rows]
+        assert deferred["start_pos"].tolist() == list(range(1, 5))[rows]
+        assert deferred["page_table"].flatten().tolist() == list(range(4))[rows]
+        assert deferred["slot_remap"].tolist() == [1, 0]
+        assert deferred["prompt_tokens"].flatten().tolist() == [100, 101, 102, 103][rows]
+        assert deferred["output_tokens"] == [[200], [201], [202], [203]][rows]
+        assert deferred["sampling_params"] is None
+        assert deferred["read_from_device"] is False
+        assert deferred["reload_inputs"] is True and deferred["reset_sampling_state"] is True
+        assert deferred["kv_cache"] == f"kv-{lane_idx}"
+        assert deferred["execution"] == f"trace-{lane_idx}"
+        assert _calls(lane, "sample") == []
+
+
+@pytest.mark.host
+def test_one_group_payload_is_pending_and_is_consumed_once(expect_error):
+    lanes, group = _grammar_group()
+    _, other_group = _grammar_group()
+    payload = _defer(group)
+    foreign = _defer(other_group)
+
+    with expect_error(RuntimeError, "is pending"):
+        _defer(group)
+    with expect_error(RuntimeError, "is pending"):
+        group.decode_forward(
+            torch.arange(4), torch.arange(4), torch.zeros((4, 1), dtype=torch.int32), sampling_params=_greedy()
+        )
+    with expect_error(RuntimeError, "another lane group"):
+        group.sample_deferred_decode(foreign, sampling_params=_greedy())
+    with expect_error(RuntimeError, "stale or was already sampled"):
+        group.sample_deferred_decode(lanes[0].pending, sampling_params=_greedy())
+    with expect_error(ValueError, "requires sampling_params"):
+        group.sample_deferred_decode(payload, sampling_params=None)
+    assert [len(_calls(lane, "defer")) for lane in lanes] == [1, 1]
+    assert [_calls(lane, "sample") for lane in lanes] == [[], []]
+    assert not group.terminal
+
+    outputs = group.sample_deferred_decode(payload, sampling_params=_greedy())
+
+    assert [output.lane_idx for output in outputs] == [0, 1]
+    with expect_error(RuntimeError, "stale or was already sampled"):
+        group.sample_deferred_decode(payload, sampling_params=_greedy())
+    assert [len(_calls(lane, "sample")) for lane in lanes] == [1, 1]
+    assert not group.terminal
+    assert isinstance(_defer(group), LaneGroupDeferredDecode)
+
+
+@pytest.mark.host
+def test_the_mask_and_the_sampling_params_split_by_lane_rows():
+    lanes, group = _grammar_group()
+    # Rows 0-1 belong to lane 0 and rows 2-3 to lane 1; the sets are disjoint across lanes.
+    allowed = {0: [3], 1: [5, 40], 2: [64], 3: [70, 99]}
+    mask = _grammar_mask(allowed)
+    params = _greedy(temperature=[0.0, 0.1, 0.2, 0.3], seed=[1, 2, 3, 4])
+
+    outputs = group.sample_deferred_decode(_defer(group), sampling_params=params, grammar_bitmask=mask)
+    tokens, log_probs = group.process_decode_output_host(outputs, is_tokens=True)
+
+    assert tokens.tolist() == [3, 40, 64, 99]
+    assert log_probs is None
+    for lane_idx, lane in enumerate(lanes):
+        [sampled] = _calls(lane, "sample")
+        rows = slice(2 * lane_idx, 2 * lane_idx + 2)
+        assert torch.equal(sampled["grammar_bitmask"], mask[rows])
+        assert sampled["sampling_params"].temperature == params.temperature[rows]
+        assert sampled["sampling_params"].seed == params.seed[rows]
+
+    outputs = group.sample_deferred_decode(_defer(group), sampling_params=params, grammar_bitmask=None)
+
+    assert [kwargs["grammar_bitmask"] for lane in lanes for kwargs in _calls(lane, "sample")[1:]] == [None, None]
+    assert group.process_decode_output_host(outputs, is_tokens=True)[0].tolist() == [_VOCAB - 1] * 4
+
+
+def _empty_row_mask():
+    mask = _grammar_mask({3: [70]})
+    mask[3] = 0
+    return mask
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("mask", "params", "error", "message"),
+    [
+        pytest.param(_grammar_mask({0: [3]}, rows=2), _greedy(), ValueError, "expected 4 rows", id="one-lane-of-rows"),
+        pytest.param(_grammar_mask({0: [3]}, rows=6), _greedy(), ValueError, "expected 4 rows", id="extra-rows"),
+        pytest.param(
+            _empty_row_mask(),
+            _greedy(),
+            ValueError,
+            r"DP lane 1 rejects grammar_bitmask rows \[2, 4\).*no allowed",
+            id="empty-row",
+        ),
+        pytest.param(
+            _grammar_mask({0: [3]}).to(torch.int64), _greedy(), TypeError, "DP lane 0 rejects.*int32", id="dtype"
+        ),
+        pytest.param(torch.full((4, 3), -1, dtype=torch.int32), _greedy(), ValueError, "packed width", id="width"),
+        pytest.param(
+            _grammar_mask({0: [3]}),
+            _greedy(enable_log_probs=[False, False, True, False]),
+            ValueError,
+            "does not support logprobs",
+            id="logprobs",
+        ),
+        pytest.param(
+            None,
+            _greedy(enable_log_probs=torch.tensor([False, True, False, False])),
+            ValueError,
+            "does not support logprobs",
+            id="logprobs-unmasked",
+        ),
+    ],
+)
+def test_a_bad_mask_or_logprobs_is_rejected_before_any_lane_samples(mask, params, error, message, expect_error):
+    lanes, group = _grammar_group()
+    payload = _defer(group)
+
+    with expect_error(error, message):
+        group.sample_deferred_decode(payload, sampling_params=params, grammar_bitmask=mask)
+
+    assert [_calls(lane, "sample") for lane in lanes] == [[], []]
+    # The payload was taken, so the group latches like a single executor does.
+    assert group.terminal
+    assert [lane.cleanup_calls for lane in lanes] == [1, 1]
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(("method", "action"), [("defer", "defer its decode"), ("sample", "sample its deferred")])
+def test_a_failure_in_the_second_lane_makes_the_group_terminal(method, action, expect_error):
+    lanes, group = _grammar_group()
+    lanes[1].fail_method = method
+
+    with expect_error(RuntimeError, f"DP lane 1 failed to {action}.*the lane group is terminal") as exc_info:
+        group.sample_deferred_decode(_defer(group), sampling_params=_greedy())
+
+    assert str(exc_info.value.__cause__) == f"{method} boom 1"
+    assert len(_calls(lanes[0], method)) == 1
+    assert group.terminal
+    assert [lane.cleanup_calls for lane in lanes] == [1, 1]
+    with expect_error(RuntimeError, "terminal"):
+        _defer(group)
+
+
+@pytest.mark.host
+def test_warmup_forwards_the_grammar_flag_to_every_lane():
+    lanes, group = _grammar_group()
+
+    for grammar in (True, False):
+        group.warmup_model_decode(
+            kv_cache=["kv-0", "kv-1"],
+            max_batch_size=4,
+            num_blocks=8,
+            can_sample_on_device=True,
+            enable_trace=False,
+            can_sample_device_grammar=grammar,
+        )
+
+    for lane_idx, lane in enumerate(lanes):
+        warmups = _calls(lane, "warmup_decode")
+        assert [warmup["can_sample_device_grammar"] for warmup in warmups] == [True, False]
+        assert all(warmup["max_batch_size"] == 2 and warmup["kv_cache"] == f"kv-{lane_idx}" for warmup in warmups)
+
+
+@pytest.mark.host
+def test_synchronous_structured_steps_reload_then_process_the_sampled_lanes():
+    """Synchronous scheduling drains before each structured step and reloads its inputs."""
+
+    lanes, group = _grammar_group()
+    constraints = ({0: [3], 2: [64]}, {1: [31], 3: [96, 97]})
+
+    for allowed in constraints:
+        payload = _defer(group, reload_inputs=True)
+        sampled = group.sample_deferred_decode(
+            payload, sampling_params=_greedy(), grammar_bitmask=_grammar_mask(allowed)
+        )
+        tokens, _ = group.process_decode_output_host(sampled, is_tokens=True)
+        for row, token_ids in allowed.items():
+            assert int(tokens[row]) in token_ids
+
+    for lane in lanes:
+        assert [name for name, _ in lane.calls] == ["defer", "sample", "process"] * 2
+        assert [kwargs["reload_inputs"] for kwargs in _calls(lane, "defer")] == [True, True]
+
+
+@pytest.mark.host
+def test_an_async_structured_continuation_is_a_steady_step_read_after_sampling():
+    """With asynchronous scheduling a structured continuation is a steady step: no
+    reload, then an asynchronous read of the sampled lanes and host processing."""
+
+    lanes, group = _grammar_group()
+    steps = (
+        (True, {0: [3], 2: [64]}),
+        (False, {1: [31], 3: [96, 97]}),
+        (False, None),  # every structured request finished in flight
+    )
+
+    for reload_inputs, allowed in steps:
+        payload = _defer(group, reload_inputs=reload_inputs)
+        mask = None if allowed is None else _grammar_mask(allowed)
+        sampled = group.sample_deferred_decode(payload, sampling_params=_greedy(), grammar_bitmask=mask)
+        host_outputs, events = group.read_decode_output(sampled, async_read=True)
+        tokens, _ = group.process_decode_output_host(host_outputs, is_tokens=True)
+        assert events == ["event-0", "event-1"]
+        for row in range(4):
+            expected = (allowed or {}).get(row)
+            assert int(tokens[row]) in (expected or [_VOCAB - 1])
+
+    for lane in lanes:
+        assert [name for name, _ in lane.calls] == ["defer", "sample", "read", "process"] * 3
+        assert [kwargs["reload_inputs"] for kwargs in _calls(lane, "defer")] == [True, False, False]
+        assert all(kwargs["async_read"] is True for kwargs in _calls(lane, "read"))
