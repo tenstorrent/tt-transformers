@@ -356,12 +356,18 @@ def _dump_cache_file_atomically(cache_file: pathlib.Path, tensor: ttnn.Tensor) -
     on one host or on several hosts sharing a filesystem) and fill it at the same
     time. A reader treats an existing file as a cache hit, so the tensor is written
     to a temporary name in the same directory and renamed into place, which is
-    atomic on POSIX filesystems. The name carries the hostname as well as the
-    process id, because process ids repeat across hosts: two writers sharing one
-    temporary file could publish each other's partial writes.
+    atomic on POSIX filesystems. The name carries a digest of the hostname as well
+    as the process id, because process ids repeat across hosts: two writers sharing
+    one temporary file could publish each other's partial writes.
+
+    The digest has a fixed width, so the temporary name is at most 21 bytes longer
+    than the cache file's own name whatever the hostname. ttnn may add a suffix of
+    its own while it writes, and a long hostname would otherwise push the name past
+    the filesystem's 255-byte limit.
     """
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = cache_file.with_name(f"{cache_file.name}.{socket.gethostname()}.{os.getpid()}.tmp")
+    host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:8]
+    temporary = cache_file.with_name(f"{cache_file.name}.{host}.{os.getpid()}.tmp")
     try:
         ttnn._ttnn.tensor.dump_tensor_flatbuffer(str(temporary), tensor)
         if not temporary.exists():

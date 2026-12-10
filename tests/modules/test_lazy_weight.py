@@ -1090,25 +1090,52 @@ def test_failed_cache_write_leaves_no_file(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.host
-def test_cache_write_temporary_name_is_unique_per_host_and_process(tmp_path):
-    """Process ids repeat across hosts that share a cache directory, so the
-    temporary name must carry the hostname too."""
-    cache_file = tmp_path / "weight.tensorbin"
+def _temporary_cache_names(cache_file, hostnames, pid=None):
+    """The temporary names _dump_cache_file_atomically writes to, one per hostname."""
     written = []
 
     def dump(path, tensor):
         written.append(Path(path).name)
         Path(path).write_bytes(b"complete")
 
-    with (
-        patch("tt_transformers.modules.lazy_weight.socket.gethostname", return_value="host-a"),
-        patch.object(ttnn._ttnn.tensor, "dump_tensor_flatbuffer", side_effect=dump),
-    ):
-        _dump_cache_file_atomically(cache_file, object())
+    for hostname in hostnames:
+        with (
+            patch("tt_transformers.modules.lazy_weight.socket.gethostname", return_value=hostname),
+            patch("tt_transformers.modules.lazy_weight.os.getpid", return_value=pid or os.getpid()),
+            patch.object(ttnn._ttnn.tensor, "dump_tensor_flatbuffer", side_effect=dump),
+        ):
+            _dump_cache_file_atomically(cache_file, object())
+    return written
 
-    assert written == [f"weight.tensorbin.host-a.{os.getpid()}.tmp"]
+
+@pytest.mark.host
+def test_cache_write_temporary_name_is_unique_per_host_and_process(tmp_path):
+    """Process ids repeat across hosts that share a cache directory, so the
+    temporary name must depend on the hostname too."""
+    cache_file = tmp_path / "weight.tensorbin"
+
+    host_a, host_b = _temporary_cache_names(cache_file, ["host-a", "host-b"])
+
+    assert host_a != host_b
+    for name in (host_a, host_b):
+        assert name.startswith("weight.tensorbin.")
+        assert name.endswith(f".{os.getpid()}.tmp")
     assert cache_file.read_bytes() == b"complete"
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("hostname", ["host-a", "h" * 64, "h" * 253], ids=["short", "64-byte", "253-byte"])
+def test_cache_write_temporary_name_stays_within_a_fixed_length_of_the_cache_name(tmp_path, hostname):
+    """ttnn may add its own suffix while it writes, so the temporary name has to
+    leave room under the 255-byte filename limit whatever the hostname: at most
+    21 bytes beyond the cache file's name, at Linux's largest possible pid."""
+    cache_file = tmp_path / ("w" * 200 + ".tensorbin")
+
+    (temporary,) = _temporary_cache_names(cache_file, [hostname], pid=4194304)
+
+    assert len(temporary.encode()) - len(cache_file.name.encode()) <= 21
+    assert cache_file.read_bytes() == b"complete"
+    assert [p.name for p in tmp_path.iterdir()] == [cache_file.name]
 
 
 @pytest.mark.host
