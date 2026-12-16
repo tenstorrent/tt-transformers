@@ -723,9 +723,11 @@ class Attention1D(LightweightModule):
         current_pos: ttnn.Tensor,
         rot_mats: tuple[ttnn.Tensor, ttnn.Tensor],
         page_table: ttnn.Tensor | None = None,
+        *,
+        rows_per_user: int = 1,
     ) -> ttnn.Tensor:
         """
-        Decode forward - single token per user.
+        Decode forward - one token per batch row.
 
         Args:
             x: Input tensor, shape (seq_len, 1, batch, dim), TILE_LAYOUT.
@@ -735,11 +737,23 @@ class Attention1D(LightweightModule):
             rot_mats: Tuple of (cos, sin) rotation matrices for rotary embedding,
                 each shape (1, batch, head_dim, head_dim), TILE_LAYOUT, L1 interleaved.
             page_table: Page table for paged attention (optional).
+            rows_per_user: Consecutive tokens of one sequence per call (default 1). With T > 1 the
+                batch rows are user-major: row ``u*T + j`` is token j of user u at position
+                ``current_pos[u*T + j]``, normally ``p_u + j``. All T rows of a user map its blocks
+                through the same page table; a row may carry only the blocks up to its own position
+                (the decode runtime zeroes the rest), so the KV write maps all of a user's rows through
+                its last row, which must hold the user's highest position. An active user therefore
+                fills all T rows (pad a short proposal by repeating its last token); an inactive user
+                sets all T positions to -1. Rows of different users must not share a KV cache tile
+                (the same rule as T = 1). Each row attends to its own position, so one call scores T
+                candidate tokens per user, as a speculative-decoding verify needs. Requires a paged
+                cache.
 
         Returns:
             Output tensor (seq_len, 1, batch, dim), DRAM WIDTH_SHARDED
             (``decode_residual_memcfg``).
         """
+        _validate_rows_per_user(rows_per_user, self.config.max_batch_size, page_table)
         self.load_device_weights()
         x = _load_input_device_tensor(x, self.config, mode="decode")
         cfg = self.config
@@ -806,7 +820,10 @@ class Attention1D(LightweightModule):
         # --- STAGE 6: KV Cache Update ---
         # Method bound at construction based on use_qk_fused (see _bind_forward_methods)
         keys, values = self.kv_cache
-        self._kv_update_decode(keys, values, k_heads, v_heads, current_pos, page_table)
+        if rows_per_user == 1:
+            self._kv_update_decode(keys, values, k_heads, v_heads, current_pos, page_table)
+        else:
+            self._kv_update_decode_rows(keys, values, k_heads, v_heads, current_pos, page_table, rows_per_user)
         ttnn.deallocate(k_heads)
         ttnn.deallocate(v_heads)
 
@@ -849,6 +866,7 @@ class Attention1D(LightweightModule):
         chunk_page_table: ttnn.Tensor | None = None,
         chunk_start_idx: int | None = None,
         batch_size: int = 1,
+        rows_per_user: int = 1,
     ) -> ttnn.Tensor:
         """Dispatch to the appropriate forward method based on mode."""
         if mode == "prefill":
@@ -867,6 +885,7 @@ class Attention1D(LightweightModule):
                 current_pos,
                 rot_mats,
                 page_table=page_table,
+                rows_per_user=rows_per_user,
             )
 
     def _bind_forward_methods(self):
@@ -1154,6 +1173,83 @@ class Attention1D(LightweightModule):
         """Separate KV cache update - independent kernels for K and V."""
         ttnn.experimental.paged_update_cache(keys, k_heads, update_idxs_tensor=current_pos, page_table=page_table)
         ttnn.experimental.paged_update_cache(values, v_heads, update_idxs_tensor=current_pos, page_table=page_table)
+
+    def _kv_update_decode_rows(
+        self,
+        keys: ttnn.Tensor,
+        values: ttnn.Tensor,
+        k_heads: ttnn.Tensor,
+        v_heads: ttnn.Tensor,
+        current_pos: ttnn.Tensor,
+        page_table: ttnn.Tensor,
+        rows_per_user: int,
+    ) -> None:
+        """KV cache update for T = ``rows_per_user`` consecutive tokens of each user.
+
+        The single-row update runs one core per batch row, and each core reads, patches and writes
+        back the cache tile of its position. A user's T consecutive positions usually share one
+        cache tile, so in one single-row call those cores would race and drop rows. Here each user's
+        T rows go to one core instead, which applies all of them in one read-modify-write per cache
+        tile (``paged_fused_update_cache`` with ``rows_per_user``). The cache bytes equal T
+        single-row calls.
+        """
+        batch_rows = k_heads.shape[1]
+        users = batch_rows // rows_per_user
+        rows = rows_per_user * TILE_SIZE
+        head_dim = k_heads.shape[-1]
+        # [1, users*T, heads, head_dim] holds one 32-row tile per batch row (heads padded to 32), so
+        # viewing it as [1, users, T*32, head_dim] keeps the tile order: tile (u, j) is row u*T + j.
+        # The explicit padded shape makes reshape take its tile-view path.
+        view = ttnn.Shape([1, users, rows, head_dim])
+        # The update maps all of a user's rows through one page table row. Use row u*T + T - 1, the
+        # user's last and highest position: the decode runtime gives each row only the blocks up to its
+        # own position, so the first row's copy would map a later row past a block boundary to block 0.
+        user_page_table = ttnn.slice(
+            page_table, (rows_per_user - 1, 0), (batch_rows, page_table.shape[-1]), (rows_per_user, 1)
+        )
+        grouped = []
+        # V on cores [0, users), K on [users, 2*users): the fused update needs disjoint core sets.
+        for heads, first_core in ((v_heads, 0), (k_heads, users)):
+            interleaved = ttnn.to_memory_config(heads, ttnn.L1_MEMORY_CONFIG)
+            regrouped = ttnn.reshape(interleaved, view, view)
+            grouped.append(
+                ttnn.to_memory_config(regrouped, self._decode_rows_memcfg(first_core, users, rows, head_dim))
+            )
+            if regrouped.buffer_address() != interleaved.buffer_address():
+                ttnn.deallocate(regrouped)
+            ttnn.deallocate(interleaved)
+        v_grouped, k_grouped = grouped
+        ttnn.experimental.paged_fused_update_cache(
+            keys,
+            k_grouped,
+            values,
+            v_grouped,
+            update_idxs_tensor=current_pos,
+            page_table=user_page_table,
+            rows_per_user=rows_per_user,
+        )
+        ttnn.deallocate(k_grouped)
+        ttnn.deallocate(v_grouped)
+        ttnn.deallocate(user_page_table)
+
+    def _decode_rows_memcfg(self, first_core: int, users: int, rows: int, head_dim: int) -> ttnn.MemoryConfig:
+        """Height shard of ``rows`` rows per user on cores [first_core, first_core + users), row-major."""
+        grid = self.config.mesh_device.compute_with_storage_grid_size()
+        if first_core + users > grid.x * grid.y:
+            raise ValueError(
+                f"rows_per_user needs {first_core + users} cores for {users} users, but the grid has {grid.x * grid.y}"
+            )
+        cores = ttnn.CoreRangeSet(
+            {
+                ttnn.CoreRange(ttnn.CoreCoord(i % grid.x, i // grid.x), ttnn.CoreCoord(i % grid.x, i // grid.x))
+                for i in range(first_core, first_core + users)
+            }
+        )
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(cores, [rows, head_dim], ttnn.ShardOrientation.ROW_MAJOR),
+        )
 
     def load_device_weights(self):
         """Materialize LazyWeights onto device. Called automatically on first forward; idempotent."""
@@ -2254,6 +2350,20 @@ def _num_to_corerange(num_cores: int, start_core: ttnn.CoreCoord = None) -> ttnn
     end_x = (total_cores_with_start - 1) % row_size
 
     return ttnn.CoreRange(start_core, ttnn.CoreCoord(end_x, end_y))
+
+
+def _validate_rows_per_user(rows_per_user, max_batch_size: int, page_table) -> None:
+    """Reject a ``rows_per_user`` the decode KV update cannot honor, before any device work."""
+    if not isinstance(rows_per_user, int) or isinstance(rows_per_user, bool) or rows_per_user < 1:
+        raise ValueError(f"rows_per_user must be a positive integer, got {rows_per_user!r}")
+    if rows_per_user == 1:
+        return
+    if page_table is None:
+        raise ValueError("rows_per_user > 1 requires a paged KV cache and its page_table")
+    if max_batch_size % rows_per_user:
+        raise ValueError(f"rows_per_user={rows_per_user} must divide max_batch_size={max_batch_size}")
+    if rows_per_user > TILE_SIZE:
+        raise ValueError(f"rows_per_user must be at most {TILE_SIZE}, got {rows_per_user}")
 
 
 def _load_input_device_tensor(x: ttnn.Tensor | LazyWeight, config: Attention1DConfig, mode: str) -> ttnn.Tensor:
