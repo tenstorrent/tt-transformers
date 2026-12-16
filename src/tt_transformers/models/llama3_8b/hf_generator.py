@@ -460,7 +460,8 @@ def _max_prefill_chunk_size(mesh_device) -> int:
         "N300": 64,
         "N150x4": 4,
         "T3K": 128,
-        "P150": 4,
+        "P100": 32,
+        "P150": 64,
         "P300": 4,
         "P150x4": 128,
     }[get_device_name(mesh_device)] * 1024
@@ -471,6 +472,7 @@ def _trace_prefill_supported_seq_lens(
 ) -> tuple[int, ...]:
     supported_seq_lens_by_device = {
         "N150": (128, 1024),
+        "P100": (128, 1024),
         "P150": (128, 1024),
         "P300": (128, 1024),
         "P150x4": (128, 1024),

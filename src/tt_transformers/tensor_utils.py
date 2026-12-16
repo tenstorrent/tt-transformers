@@ -25,6 +25,24 @@ def nearest_32(value: int) -> int:
     return nearest_multiple(value, TILE_SIZE)
 
 
+def dram_sharded_matmul_num_workers(n: int, dram_banks: int) -> int:
+    """Prefer 3 then 2 DRAM readers per bank when the shard width divides evenly.
+
+    Single-chip P150 Llama decode projections use this. A width that divides
+    neither 3 nor 2 stays on one reader. ``n`` is the projection N, in elements.
+    """
+
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        raise ValueError("n must be a positive integer")
+    if not isinstance(dram_banks, int) or isinstance(dram_banks, bool) or dram_banks <= 0:
+        raise ValueError("dram_banks must be a positive integer")
+    shard_width_tiles = math.ceil(n / (TILE_SIZE * dram_banks))
+    for num_workers in (3, 2):
+        if shard_width_tiles % num_workers == 0:
+            return num_workers
+    return 1
+
+
 @contextlib.contextmanager
 def single_threaded_torch():
     """Run host torch ops on one intra-op thread, then restore the thread count.
