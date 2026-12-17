@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from typing import Any, TypedDict
@@ -16,6 +16,18 @@ from typing import Any, TypedDict
 import torch
 
 from tt_transformers.llm_runtime.execution import EagerExecutor, TracedExecutor
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class LaneGroupDeferredDecode:
+    """One deferred decode across a lane group: every lane's payload, in lane order.
+
+    Opaque to callers. `LaneGroupExecutor.sample_deferred_decode` consumes it
+    once.
+    """
+
+    group: LaneGroupExecutor
+    lane_payloads: tuple[Any, ...]
 
 
 class _LanePrefillKwargs(TypedDict):
@@ -55,7 +67,8 @@ class LaneGroupExecutor:
     ``Llama3Generator`` calls the same public surface for a single
     ``Llama3Executor`` or this group. Prefill rows are assigned by slot to
     lanes and restored to source order; decode tensors are split into
-    contiguous lane batches and aggregated after execution. Warmup, cache
+    contiguous lane batches and aggregated after execution. A deferred device
+    grammar decode splits its mask rows the same way. Warmup, cache
     configuration, and cleanup are replicated across all lanes.
     """
 
@@ -74,6 +87,7 @@ class LaneGroupExecutor:
         self._pending_lock = threading.Lock()
         self._pending_futures: set[Future[Any]] = set()
         self._output_pool: ThreadPoolExecutor | None = None
+        self._pending_deferred: LaneGroupDeferredDecode | None = None
 
         try:
             capacities = [int(lane.model.config.max_batch_size) for lane in self.lanes]
@@ -126,6 +140,31 @@ class LaneGroupExecutor:
     @property
     def terminal(self) -> bool:
         return self._terminal
+
+    # Device grammar (vLLM structured outputs). A deferred group decode defers
+    # every lane on its own contiguous slice of the batch and returns one
+    # `LaneGroupDeferredDecode` over the lane payloads. The step's mask covers
+    # the whole batch and splits like the decode rows: lane ``i`` samples rows
+    # ``[i * per_lane_max_batch_size, (i + 1) * per_lane_max_batch_size)``.
+    @property
+    def device_grammar_enabled(self) -> bool:
+        """True only when every lane can apply a grammar mask."""
+
+        return all(bool(lane.device_grammar_enabled) for lane in self.lanes)
+
+    def enable_device_grammar(self) -> None:
+        """Enable device grammar on every lane before warmup.
+
+        A lane raises if it already captured a trace, and leaves the feature off
+        without raising if its sampler cannot apply a mask; the group then
+        reports `device_grammar_enabled` False.
+        """
+
+        def operation() -> None:
+            for lane in self.lanes:
+                lane.enable_device_grammar()
+
+        self._run_guarded(operation)
 
     def configure_paged_kv_cache(self, config: Any | Sequence[Any]) -> None:
         """Apply one shared or per-lane resolved KV-cache configuration."""
@@ -253,7 +292,10 @@ class LaneGroupExecutor:
         num_blocks: int,
         can_sample_on_device: bool,  # ↓ Execution policy
         enable_trace: bool,
+        can_sample_device_grammar: bool = False,
     ) -> None:
+        grammar = {"can_sample_device_grammar": True} if can_sample_device_grammar else {}
+
         def operation() -> None:
             for lane_idx, lane in enumerate(self.lanes):
                 lane_kv_cache = None if kv_cache is None else self._lane_value(kv_cache, lane_idx, "KV caches")
@@ -263,6 +305,7 @@ class LaneGroupExecutor:
                     num_blocks=num_blocks,
                     can_sample_on_device=can_sample_on_device,
                     enable_trace=enable_trace,
+                    **grammar,
                 )
 
         self._run_guarded(lambda: self._run_warmup_barrier(operation, enable_trace=enable_trace))
@@ -385,8 +428,23 @@ class LaneGroupExecutor:
         reset_sampling_state: bool = False,
         read_from_device: bool = True,  # ↓ Output policy
         execution: Sequence[EagerExecutor | TracedExecutor] | None = None,  # ↓ Internal dispatch
+        defer_device_sampling: bool = False,  # ↓ Deferred device sampling
     ) -> Any:
-        """Split one decode batch into contiguous lane calls and aggregate it."""
+        """Split one decode batch into contiguous lane calls and aggregate it.
+
+        With ``defer_device_sampling`` every lane runs only its model body, and
+        the returned `LaneGroupDeferredDecode` is sampled once by
+        `sample_deferred_decode`.
+        """
+
+        self._ensure_active()
+        if self._pending_deferred is not None:
+            raise RuntimeError("a deferred decode is pending; sample it with sample_deferred_decode() first")
+        if defer_device_sampling:
+            if sampling_params is not None or read_from_device:
+                raise ValueError("a deferred decode takes no sampling_params and requires read_from_device=False")
+            if not self.device_grammar_enabled:
+                raise RuntimeError("deferred device sampling requires enable_device_grammar() on every DP lane")
 
         def operation() -> Any:
             lane_outputs = []
@@ -406,15 +464,73 @@ class LaneGroupExecutor:
                 reset_sampling_state=reset_sampling_state,
                 execution=execution,
             ):
-                lane_outputs.append(
-                    self.lanes[lane_idx].decode_forward(
-                        read_from_device=read_from_device,
-                        **lane_kwargs,
+                lane = self.lanes[lane_idx]
+                if defer_device_sampling:
+                    lane_outputs.append(
+                        _run_lane_step(
+                            lane_idx,
+                            "defer its decode",
+                            lane.decode_forward,
+                            read_from_device=False,
+                            defer_device_sampling=True,
+                            **lane_kwargs,
+                        )
                     )
-                )
+                else:
+                    lane_outputs.append(lane.decode_forward(read_from_device=read_from_device, **lane_kwargs))
+            if defer_device_sampling:
+                payload = LaneGroupDeferredDecode(group=self, lane_payloads=tuple(lane_outputs))
+                self._pending_deferred = payload
+                return payload
             if not read_from_device:
                 return lane_outputs
             return _aggregate_contiguous_outputs(lane_outputs)
+
+        return self._run_guarded(operation)
+
+    def sample_deferred_decode(self, payload: Any, *, sampling_params: Any, grammar_bitmask: Any = None) -> Any:
+        """Sample a deferred group decode through the step's grammar mask.
+
+        ``grammar_bitmask`` is vLLM's packed int32 mask with one row per global
+        decode row: ``max_batch_size`` rows, the lanes' rows concatenated in lane
+        order. ``None`` samples every lane unmasked. Returns the lane outputs in
+        lane order, as ``decode_forward(..., read_from_device=False)`` does.
+
+        A payload that is not the pending one raises and changes nothing. Once
+        the pending payload is taken, the mask and the request are checked
+        against every lane before any lane samples, and any failure leaves the
+        group terminal: a lane that failed after another lane sampled would
+        leave the lanes inconsistent.
+        """
+
+        self._ensure_active()
+        if sampling_params is None:
+            raise ValueError("sample_deferred_decode requires sampling_params")
+        if payload is not self._pending_deferred or not isinstance(payload, LaneGroupDeferredDecode):
+            if isinstance(payload, LaneGroupDeferredDecode) and payload.group is not self:
+                raise RuntimeError("deferred decode payload was submitted through another lane group")
+            raise RuntimeError("deferred decode payload is stale or was already sampled")
+
+        def operation() -> list[Any]:
+            self._pending_deferred = None
+            if _requests_log_probs(sampling_params):
+                raise ValueError("device grammar sampling does not support logprobs; sample these requests on host")
+            lane_masks = self._lane_grammar_masks(grammar_bitmask)
+            lane_params = [
+                _slice_contiguous_sampling_params(sampling_params, start, start + self.per_lane_max_batch_size)
+                for start in range(0, self.max_batch_size, self.per_lane_max_batch_size)
+            ]
+            return [
+                _run_lane_step(
+                    lane_idx,
+                    "sample its deferred decode",
+                    lane.sample_deferred_decode,
+                    payload.lane_payloads[lane_idx],
+                    sampling_params=lane_params[lane_idx],
+                    grammar_bitmask=lane_masks[lane_idx],
+                )
+                for lane_idx, lane in enumerate(self.lanes)
+            ]
 
         return self._run_guarded(operation)
 
@@ -696,6 +812,38 @@ class LaneGroupExecutor:
                 lane_kwargs["slot_remap"] = lane_slot_remap
             yield lane_idx, lane_kwargs
 
+    def _lane_grammar_masks(self, grammar_bitmask: Any) -> list[Any]:
+        """Split the step's mask into lane row slices, each checked by its lane's sampler.
+
+        Each lane's sampler validates its slice exactly as the lane will at
+        sample time (dtype, packed width, no empty row), so no lane rejects its
+        slice after another lane has sampled.
+        """
+
+        if grammar_bitmask is None:
+            return [None] * self.tt_data_parallel
+        if not isinstance(grammar_bitmask, torch.Tensor):
+            raise TypeError(f"grammar_bitmask must be a torch.Tensor, got {type(grammar_bitmask).__name__}")
+        if grammar_bitmask.ndim != 2 or int(grammar_bitmask.shape[0]) != self.max_batch_size:
+            raise ValueError(
+                f"DP grammar_bitmask must cover every decode row: expected {self.max_batch_size} rows "
+                f"({self.tt_data_parallel} lanes of {self.per_lane_max_batch_size}), got shape "
+                f"{tuple(grammar_bitmask.shape)}"
+            )
+        lane_masks = []
+        for lane_idx in range(self.tt_data_parallel):
+            start = lane_idx * self.per_lane_max_batch_size
+            end = start + self.per_lane_max_batch_size
+            lane_mask = grammar_bitmask[start:end]
+            try:
+                self.model[lane_idx].sampling.validate_grammar_bitmask(lane_mask)
+            except (TypeError, ValueError) as error:
+                raise type(error)(
+                    f"DP lane {lane_idx} rejects grammar_bitmask rows [{start}, {end}): {error}"
+                ) from error
+            lane_masks.append(lane_mask)
+        return lane_masks
+
     def _prefill_lane_groups(self, empty_slots: list[Any]):
         groups: list[list[tuple[int, int]]] = [[] for _ in self.lanes]
         for row, slot_value in enumerate(empty_slots):
@@ -767,6 +915,8 @@ class LaneGroupExecutor:
     def _cleanup_impl(self) -> list[BaseException]:
         with self._cleanup_lock:
             self._terminal = True
+            # Each lane's cleanup releases its own unsampled deferred body.
+            self._pending_deferred = None
             if self._cleaned_up:
                 return []
             failures: list[BaseException] = []
@@ -805,6 +955,31 @@ class LaneGroupExecutor:
 
             self._cleaned_up = all(self._lane_cleanup_complete) and self._pool_cleanup_complete
             return failures
+
+
+def _run_lane_step(lane_idx: int, action: str, call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Run one lane's part of a deferred grammar step; a failure names the lane."""
+
+    try:
+        return call(*args, **kwargs)
+    except Exception as error:
+        raise RuntimeError(
+            f"DP lane {lane_idx} failed to {action}; the lane group is terminal: {type(error).__name__}: {error}"
+        ) from error
+
+
+def _requests_log_probs(sampling_params: Any) -> bool:
+    """Whether any row of a global decode request asks for logprobs."""
+
+    if isinstance(sampling_params, Mapping):
+        value = sampling_params.get("enable_log_probs", False)
+    else:
+        value = getattr(sampling_params, "enable_log_probs", False)
+    if isinstance(value, torch.Tensor):
+        return bool(value.any())
+    if isinstance(value, (list, tuple)):
+        return any(bool(row) for row in value)
+    return bool(value)
 
 
 def _slice_prefill_request_state(
