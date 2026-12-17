@@ -24,7 +24,7 @@ import tt_transformers.llm_runtime.prefill.runtime as prefill_module
 import tt_transformers.llm_runtime.prefill.sampling_helpers as sampling_helpers
 import tt_transformers.llm_runtime.tensor_resources as tensor_resources_module
 import tt_transformers.llm_runtime.trace_compiler as trace_compiler_module
-from tt_transformers.llm_runtime.config import PageTableLayout
+from tt_transformers.llm_runtime.config import PageTableLayout, fit_paged_kv_num_blocks
 from tt_transformers.llm_runtime.output_reader import OutputReader
 from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig
 from tt_transformers.llm_runtime.prefill.inputs import PrefillDeviceInputs, PrefillHostInputs, PrefillPositionInputs
@@ -3406,6 +3406,48 @@ def test_a_prompt_below_an_unaligned_max_seq_len_is_served_at_the_bucket_above_i
     (warmup,) = runtime.prepare(tokens=tokens, page_table=page_table, prompt_lens=prompt_lens, start_pos=start_pos)
     assert servable_length == 1504
     assert warmup.program_signatures == prepared.program_signatures
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("max_seq_len", [160, 256, 500, 512, 600, 768, 1000])
+def test_every_cached_prefix_plans_inside_the_page_table_below_1024_tokens(max_seq_len):
+    # Below 1024 tokens a 129-token tail already pads to the 1024 bucket, longer
+    # than max_seq_len, and a cached prefix shifts that chunk further along the
+    # page table. The layout the executors resolve must hold every such chunk.
+    layout = PageTableLayout.resolve(
+        block_size=32,
+        model_max_sequence_length=max_seq_len,
+        physical_num_blocks=fit_paged_kv_num_blocks(1, max_seq_len=max_seq_len, block_size=32),
+        max_prefill_chunk_size=min(2048, max_seq_len),
+    )
+    runtime = _runtime(page_table_layout=layout)
+    servable_length = layout.raw_capacity_width * layout.block_size
+    planned_buckets = set()
+    for cached_tokens in range(0, servable_length, layout.block_size):
+        for uncached_length in sorted({1, 128, 129, servable_length - cached_tokens}):
+            if uncached_length > servable_length - cached_tokens:
+                continue
+            tokens, page_table, prompt_lens, start_pos = _inputs(
+                prompt_length=cached_tokens + uncached_length,
+                cached_tokens=cached_tokens,
+                page_width=layout.raw_capacity_width,
+            )
+
+            (prepared,) = runtime.prepare(
+                tokens=tokens, page_table=page_table, prompt_lens=prompt_lens, start_pos=start_pos
+            )
+
+            request = prepared.request
+            assert request.padded_sequence_length == _padded_prefill_length(uncached_length)
+            assert request.page_table_width == layout.prefill_width
+            last_chunk = request.chunks[-1]
+            assert last_chunk.chunk_start_idx + last_chunk.chunk_size <= layout.prefill_width * layout.block_size
+            planned_buckets.add((cached_tokens > 0, request.padded_sequence_length))
+    # A cached prefix leaves room for a 1024-bucket tail once one block plus 129 tokens fit.
+    cached_reaches_1024 = servable_length - layout.block_size > 128
+    assert planned_buckets == {(False, 128), (False, 1024), (True, 128)} | (
+        {(True, 1024)} if cached_reaches_1024 else set()
+    )
 
 
 @pytest.mark.host
