@@ -2099,7 +2099,7 @@ def _attention_gate_kernel(fidelity, *, approximate, fp32):
     )
 
 
-def _build_synthetic_attention_gate(mesh_device, *, paged: bool, is_blackhole: bool):
+def _build_synthetic_attention_gate(mesh_device, *, paged: bool, is_blackhole: bool, max_batch_size: int = 1):
     """Build a reduced Llama layer with explicit common-config requests."""
     torch.manual_seed(2026)
     num_devices = mesh_device.get_num_devices()
@@ -2109,7 +2109,6 @@ def _build_synthetic_attention_gate(mesh_device, *, paged: bool, is_blackhole: b
     n_heads = 32
     n_kv_heads = 8
     head_dim = 128
-    max_batch_size = 1
     max_seq_len = 320
     hf_config = LlamaConfig(
         vocab_size=256,
@@ -2387,6 +2386,169 @@ def test_attention_1d_blackhole_common_config_paged_prefill_decode_transition_ca
         tuple(ttnn_mesh_device.shape),
         elapsed_ms,
     )
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("rows_per_user", "max_batch_size", "paged", "message"),
+    [
+        (0, 8, True, "positive integer"),
+        (True, 8, True, "positive integer"),
+        (2.0, 8, True, "positive integer"),
+        (4, 8, False, "paged KV cache"),
+        (3, 8, True, "must divide max_batch_size=8"),
+        (64, 64, True, "at most 32"),
+    ],
+)
+def test_attention_1d_rows_per_user_rejects_unsupported_requests(rows_per_user, max_batch_size, paged, message):
+    page_table = object() if paged else None
+    with pytest.raises(ValueError, match=message):
+        attention_1d_module._validate_rows_per_user(rows_per_user, max_batch_size, page_table)
+
+
+@pytest.mark.host
+def test_attention_1d_rows_per_user_defaults_to_one_row_and_reaches_decode():
+    for method in (Attention1D.decode_forward, Attention1D.forward):
+        assert inspect.signature(method).parameters["rows_per_user"].default == 1
+    attention_1d_module._validate_rows_per_user(1, 1, None)  # the unchanged single-row request
+
+    calls = []
+    fake = SimpleNamespace(decode_forward=lambda *args, **kwargs: calls.append(kwargs))
+    Attention1D.forward(fake, "x", "pos", "rot", mode="decode", page_table="pt", rows_per_user=4)
+    assert calls == [{"page_table": "pt", "rows_per_user": 4}]
+
+
+def _decode_inputs(model, mesh_device, rope, tokens, positions, page_table):
+    """Device inputs of one decode call: ``tokens`` [rows, dim] at ``positions`` [rows] (-1 = inactive row)."""
+    mesh_shape = tuple(mesh_device.shape)
+    dim = model.config.dim
+    tt_input = ttnn.from_torch(
+        tokens.reshape(1, 1, -1, dim),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=(None, None), mesh_shape=mesh_shape),
+    )
+    tt_input = ttnn.to_memory_config(tt_input, model.config.decode_input_memcfg)
+    current_pos = ttnn.from_torch(
+        positions.to(torch.int32),
+        device=mesh_device,
+        dtype=ttnn.int32,
+        mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(mesh_device),
+    )
+    page_table_tt = ttnn.from_torch(
+        page_table,
+        device=mesh_device,
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=(None, None), mesh_shape=mesh_shape),
+    )
+    return current_pos, tt_input, page_table_tt, rope.get_rot_mats(positions.clamp(min=0))
+
+
+def _cache_bytes(model):
+    return [to_torch_auto_compose(cache) for cache in model.kv_cache]
+
+
+def _runtime_page_table(row_pages: torch.Tensor, positions: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Each row's page table as the decode runtime builds it: only the blocks up to the row's own
+    position, zero beyond (``DecodeRuntime._normalize_page_table``); an inactive row maps nothing."""
+    table = torch.zeros_like(row_pages, dtype=torch.int32)
+    for row, position in enumerate(positions.tolist()):
+        used = (position + 1 + block_size - 1) // block_size if position >= 0 else 0
+        table[row, :used] = row_pages[row, :used].to(torch.int32)
+    return table
+
+
+@pytest.mark.device
+@pytest.mark.blackhole
+@pytest.mark.parametrize("ttnn_mesh_device", [pytest.param((1, 1), id="p150-1x1")], indirect=True)
+@pytest.mark.parametrize("rows_per_user", [2, 4])
+def test_attention_1d_rows_per_user_matches_sequential_single_row_decodes(
+    request, ttnn_mesh_device, require_blackhole_mesh_device, rows_per_user
+):
+    """One decode call carrying T consecutive tokens per user equals T single-row calls.
+
+    Two layers with the same weights are prefilled identically. One then decodes each user's T tokens
+    in T ordinary calls (one row per user per call); the other decodes all of them in one call with
+    ``rows_per_user=T``. The KV caches must be byte-equal and every token's output equal. User 0's
+    rows straddle a 32-row cache tile and a 64-row page block (positions 126..); user 1's stay inside
+    one tile, where a single-row call over all T rows would race on the tile. Each row's page table
+    holds only the blocks up to its own position, as the decode runtime builds it, so user 0's first
+    row cannot map the rows past the block boundary.
+    """
+    ttnn.SetDefaultDevice(ttnn_mesh_device)
+    request.addfinalizer(lambda: ttnn.SetDefaultDevice(None))
+    users, T = 2, rows_per_user
+    batch = users * T
+    sequential, _, rotary_emb, page_config = _build_synthetic_attention_gate(
+        ttnn_mesh_device, paged=True, is_blackhole=True, max_batch_size=batch
+    )
+    grouped, *_ = _build_synthetic_attention_gate(ttnn_mesh_device, paged=True, is_blackhole=True, max_batch_size=batch)
+    dim, mesh_shape = sequential.config.dim, tuple(ttnn_mesh_device.shape)
+    blocks_per_user = sequential.config.max_seq_len // page_config.block_size
+    user_pages = torch.randperm(page_config.max_num_blocks)[: users * blocks_per_user].reshape(users, blocks_per_user)
+    prompt_lens, starts = (128, 128), (126, 100)
+
+    for model in (sequential, grouped):
+        for user, prompt_len in enumerate(prompt_lens):
+            torch.manual_seed(100 + user)  # the same prompt for both layers
+            prompt = torch.randn(1, 1, prompt_len, dim, dtype=torch.bfloat16)
+            tt_prompt = ttnn.from_torch(
+                prompt,
+                device=ttnn_mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(ttnn_mesh_device, dims=(None, None), mesh_shape=mesh_shape),
+            )
+            prefill_rot = get_rot_mats_from_hf(rotary_emb, prompt_len, model.config.head_dim, ttnn_mesh_device)
+            user_pt = ttnn.from_torch(
+                user_pages[user : user + 1].to(torch.int32),
+                device=ttnn_mesh_device,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(ttnn_mesh_device, dims=(None, None), mesh_shape=mesh_shape),
+            )
+            model.forward(tt_prompt, None, prefill_rot, mode="prefill", page_table=user_pt)
+    assert all(torch.equal(a, b) for a, b in zip(_cache_bytes(sequential), _cache_bytes(grouped)))
+
+    torch.manual_seed(7)
+    tokens = torch.randn(users, T, dim, dtype=torch.bfloat16)
+    rope = RotarySetupHelper(
+        ttnn_mesh_device, batch, sequential.config.head_dim, sequential.config.max_seq_len, rotary_emb
+    )
+
+    # T ordinary calls: call j carries token j of every user, user u on row u.
+    sequential_out = torch.zeros(users, T, dim)
+    for j in range(T):
+        rows = torch.zeros(batch, dim, dtype=torch.bfloat16)
+        positions = torch.full((batch,), -1, dtype=torch.long)
+        row_pages = user_pages[0].repeat(batch, 1)
+        for user in range(users):
+            rows[user] = tokens[user, j]
+            positions[user] = starts[user] + j
+            row_pages[user] = user_pages[user]
+        page_table = _runtime_page_table(row_pages, positions, page_config.block_size)
+        current_pos, x, pt, rot = _decode_inputs(sequential, ttnn_mesh_device, rope, rows, positions, page_table)
+        out = sequential.forward(x, current_pos, rot, mode="decode", page_table=pt)
+        sequential_out[:, j] = to_torch_auto_compose(out)[0, 0, :users, :dim].float()
+
+    # One call: row u*T + j carries token j of user u; a user's rows share its page table row.
+    positions = torch.tensor([starts[u] + j for u in range(users) for j in range(T)], dtype=torch.long)
+    page_table = _runtime_page_table(user_pages.repeat_interleave(T, dim=0), positions, page_config.block_size)
+    current_pos, x, pt, rot = _decode_inputs(
+        grouped, ttnn_mesh_device, rope, tokens.reshape(batch, dim), positions, page_table
+    )
+    out = grouped.forward(x, current_pos, rot, mode="decode", page_table=pt, rows_per_user=T)
+    grouped_out = to_torch_auto_compose(out)[0, 0, :batch, :dim].float().reshape(users, T, dim)
+
+    for name, a, b in zip(("keys", "values"), _cache_bytes(sequential), _cache_bytes(grouped)):
+        assert torch.equal(a, b), f"{name} cache differs from {T} single-row decodes"
+    max_abs = (sequential_out - grouped_out).abs().max().item()
+    logger.info("rows_per_user={} decode vs {} single-row decodes: max |diff| = {}", T, T, max_abs)
+    assert torch.equal(sequential_out, grouped_out), f"decode outputs differ (max |diff| {max_abs})"
 
 
 @pytest.mark.device
