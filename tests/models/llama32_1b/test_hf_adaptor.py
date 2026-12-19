@@ -13,9 +13,25 @@ from tt_transformers.models.llama32_1b import weight_utils
 from tt_transformers.models.llama32_1b.hf_generator import (
     Llama32_1BForCausalLM,
     Llama32_1BRuntimeConfig,
+    _max_prefill_chunk_size,
     _trace_seq_lens,
     convert_hf_model_weights,
 )
+
+
+@pytest.mark.host
+@pytest.mark.model
+def test_llama32_1b_p150_prefill_chunk_is_128k(monkeypatch):
+    monkeypatch.setattr(hf_adaptor, "get_device_name", lambda mesh_device: "P150")
+    assert _max_prefill_chunk_size(object()) == 128 * 1024
+
+
+@pytest.mark.host
+@pytest.mark.model
+def test_llama32_1b_other_skus_keep_2k_prefill_chunk(monkeypatch):
+    monkeypatch.setattr(hf_adaptor, "get_device_name", lambda mesh_device: "N150")
+    assert _max_prefill_chunk_size(object()) == 2048
+
 
 LLAMA32_ROPE_PARAMETERS = {
     "rope_type": "llama3",

@@ -47,6 +47,7 @@ from tt_transformers.modules.sampling.sampling_1d import Sampling1D, Sampling1DC
 from tt_transformers.modules.tt_ccl import TT_CCL, default_topology, get_tt_ccl
 from tt_transformers.tensor_utils import (
     TILE_SIZE,
+    dram_sharded_matmul_num_workers,
     get_out_subblock_w,
     nearest_32,
     num_to_core_range_set,
@@ -1142,7 +1143,12 @@ def build_llama3_transformer_1d_config(
         shard_spec = ttnn.ShardSpec(grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR)
         return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
-    def dram_matmul_config(m, k, n, num_cores=None, fused_activation=None):
+    def p150_dram_readers(n: int) -> int:
+        if device_name != "P150":
+            return 1
+        return dram_sharded_matmul_num_workers(n, dram_grid_size.x)
+
+    def dram_matmul_config(m, k, n, num_cores=None, fused_activation=None, num_workers_per_dram_bank=1):
         if num_cores is None:
             num_cores = dram_shard_core_grid_for_k_and_n(k, n).num_cores
         return ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
@@ -1150,6 +1156,7 @@ def build_llama3_transformer_1d_config(
             per_core_M=math.ceil(m / ttnn.TILE_SIZE),
             per_core_N=math.ceil(n / (ttnn.TILE_SIZE * num_cores)),
             fused_activation=fused_activation,
+            num_workers_per_dram_bank=num_workers_per_dram_bank,
         )
 
     def create_sharded_norm_config(grid):
@@ -1259,10 +1266,23 @@ def build_llama3_transformer_1d_config(
         }
 
     def get_decode_mlp_ff1_3_prg_config():
-        return dram_matmul_config(tile_padded_batch_rows, dim, hidden_dim // cluster_shape[1], mlp_core_grid.num_cores)
+        ff1_n = hidden_dim // cluster_shape[1]
+        return dram_matmul_config(
+            tile_padded_batch_rows,
+            dim,
+            ff1_n,
+            mlp_core_grid.num_cores,
+            num_workers_per_dram_bank=p150_dram_readers(ff1_n),
+        )
 
     def get_decode_mlp_ff2_prg_config():
-        return dram_matmul_config(tile_padded_batch_rows, hidden_dim // cluster_shape[1], dim, mlp2_core_grid.num_cores)
+        return dram_matmul_config(
+            tile_padded_batch_rows,
+            hidden_dim // cluster_shape[1],
+            dim,
+            mlp2_core_grid.num_cores,
+            num_workers_per_dram_bank=p150_dram_readers(dim),
+        )
 
     def get_decode_mlp_binary_mult_mem_config():
         return ttnn.create_sharded_memory_config(
@@ -1328,6 +1348,7 @@ def build_llama3_transformer_1d_config(
             k=(n_heads * head_dim) // num_devices,
             n=dim,
             num_cores=n_heads // num_devices,
+            num_workers_per_dram_bank=p150_dram_readers(dim),
         ),
         "ATTN_ALL_GATHER_MATMUL_PROGCFG": decode_all_gather_matmul_program_config(),
         "ATTN_ALL_GATHER_MATMUL_OUTPUT_MEMCFG": decode_all_gather_matmul_output_mem_config(),
@@ -1581,6 +1602,7 @@ def build_llama3_transformer_1d_config(
             li_qkv_prefill_compute_kernel_cfg=get_math_fidelity(layer_num, "li_qkv_prefill"),
             sdpa_prefill_compute_kernel_cfg=get_math_fidelity(layer_num, "sdpa_prefill"),
             li_o_prefill_compute_kernel_cfg=get_math_fidelity(layer_num, "li_o_prefill"),
+            p150_dram_reader_search=device_name == "P150",
             prefill_qkv_grid=architecture_profile.attention_prefill_qkv_grid,
             dram_shard_grid_width=(
                 8 if arch == ttnn.device.Arch.WORMHOLE_B0 else architecture_profile.mlp_prefill_dram_shard_grid_width

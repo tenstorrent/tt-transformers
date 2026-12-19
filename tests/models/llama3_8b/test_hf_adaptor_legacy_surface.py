@@ -64,12 +64,22 @@ def test_llama3_8b_n150x4_prefill_chunk_size_matches_compatibility_default(monke
 
 @pytest.mark.host
 @pytest.mark.model
-def test_llama3_8b_p150_prefill_policy_matches_tttv1_candidate(monkeypatch):
+def test_llama3_8b_p150_prefill_chunk_is_64k(monkeypatch):
     monkeypatch.delenv("MAX_PREFILL_CHUNK_SIZE", raising=False)
     monkeypatch.setattr(hf_adaptor, "get_device_name", lambda mesh_device: "P150")
 
-    assert _max_prefill_chunk_size(object()) == 4 * 1024
-    assert _trace_prefill_supported_seq_lens("P150", 4 * 1024, 128 * 1024) == (128, 1024)
+    assert _max_prefill_chunk_size(object()) == 64 * 1024
+    assert _trace_prefill_supported_seq_lens("P150", 64 * 1024, 128 * 1024) == (128, 1024)
+
+
+@pytest.mark.host
+@pytest.mark.model
+def test_llama3_8b_p100_prefill_chunk_is_32k(monkeypatch):
+    monkeypatch.delenv("MAX_PREFILL_CHUNK_SIZE", raising=False)
+    monkeypatch.setattr(hf_adaptor, "get_device_name", lambda mesh_device: "P100")
+
+    assert _max_prefill_chunk_size(object()) == 32 * 1024
+    assert _trace_prefill_supported_seq_lens("P100", 32 * 1024, 128 * 1024) == (128, 1024)
 
 
 @pytest.mark.host

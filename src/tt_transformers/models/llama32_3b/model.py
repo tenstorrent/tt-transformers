@@ -29,6 +29,7 @@ import torch
 import ttnn
 from loguru import logger
 
+from tt_transformers.device_utils import get_device_name
 from tt_transformers.modules.attention.attention_1d import (
     Attention1D,
     Attention1DConfig,
@@ -447,6 +448,7 @@ def _build_decoder_layer(
     )
 
     paged_cfg = Llama32_3BPagedAttentionConfig(block_size=paged_block_size, max_num_blocks=paged_max_blocks)
+    p150_dram_reader_search = get_device_name(mesh_device) == "P150"
 
     attention_config = Attention1DConfig(
         wqkv=lazy_wqkv,
@@ -474,6 +476,7 @@ def _build_decoder_layer(
             k_chunk_size=0,
         ),
         prefill_qkv_minimal_matmul=wh.prefill_minimal_matmul,
+        p150_dram_reader_search=p150_dram_reader_search,
     )
 
     mlp_config = MLP1DConfig(
@@ -505,6 +508,7 @@ def _build_decoder_layer(
         ff2_compute_kernel_cfg=precision.mlp_ff2_compute_kernel_cfg,
         decode_ff2_compute_kernel_cfg=precision.mlp_ff2_compute_kernel_cfg,
         prefill_w2_minimal_matmul=wh.prefill_minimal_matmul,
+        p150_dram_reader_search=p150_dram_reader_search,
     )
 
     post_attn_decode_program_config, post_attn_decode_memory_config = _post_attn_norm_decode_configs(

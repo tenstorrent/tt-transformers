@@ -50,6 +50,7 @@ from tt_transformers.modules.tt_ccl import (
 )
 from tt_transformers.tensor_utils import (
     TILE_SIZE,
+    dram_sharded_matmul_num_workers,
     get_out_subblock_w,
     get_rot_transformation_mat,
     nearest_32,
@@ -267,6 +268,9 @@ class Attention1DConfig:
     # - Computed programmatically (get_rot_transformation_mat), not loaded from checkpoints
     transformation_mat_decode: ttnn.Tensor | None = None
     transformation_mat_prefill: ttnn.Tensor | None = None
+
+    # Single-chip P150 Llama decode: try 3 then 2 DRAM readers per bank on QKV and WO.
+    p150_dram_reader_search: bool = False
 
     # Internal: pre-computed bias LazyWeights (materialized in __init__)
     _wqkv_bias_decode: list[LazyWeight] | None = field(default=None, repr=False)
@@ -1662,11 +1666,13 @@ def _resolve_attention1d_config(
     # Decode configs - use DRAM-sharded matmul for all 1D topologies (matches TTTv1)
     if config.decode_xqkv_prg_config is None:
         attn_input_grid = _dram_shard_core_grid(dim)
+        qkv_n = qkv_size // num_devices
         to_set["decode_xqkv_prg_config"] = _dram_matmul_config(
             m=tile_padded_batch_rows,
             k=dim,
-            n=qkv_size // num_devices,
+            n=qkv_n,
             num_cores=attn_input_grid.num_cores,
+            num_workers_per_dram_bank=_p150_dram_readers(config.p150_dram_reader_search, qkv_n, mesh_device),
         )
 
     if config.decode_sdpa_prg_config is None:
@@ -1684,6 +1690,7 @@ def _resolve_attention1d_config(
             k=(n_heads * head_dim) // num_devices,
             n=dim,
             num_cores=n_local_heads,
+            num_workers_per_dram_bank=_p150_dram_readers(config.p150_dram_reader_search, dim, mesh_device),
         )
 
     if config.decode_residual_memcfg is None:
@@ -2178,8 +2185,19 @@ def _dram_shard_core_grid(k: int, tile_size: int = TILE_SIZE) -> ttnn.CoreGrid:
     return ttnn.CoreGrid(x=cols, y=rows)
 
 
+def _p150_dram_readers(enabled: bool, n: int, mesh_device) -> int:
+    if not enabled:
+        return 1
+    return dram_sharded_matmul_num_workers(n, mesh_device.dram_grid_size().x)
+
+
 def _dram_matmul_config(
-    m: int, k: int, n: int, num_cores: int, tile_size: int = TILE_SIZE
+    m: int,
+    k: int,
+    n: int,
+    num_cores: int,
+    tile_size: int = TILE_SIZE,
+    num_workers_per_dram_bank: int = 1,
 ) -> ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig:
     """Create DRAM-sharded matmul program config."""
     return ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
@@ -2187,6 +2205,7 @@ def _dram_matmul_config(
         per_core_M=math.ceil(m / tile_size),
         per_core_N=math.ceil(n / (tile_size * num_cores)),
         fused_activation=None,
+        num_workers_per_dram_bank=num_workers_per_dram_bank,
     )
 
 

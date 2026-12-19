@@ -34,7 +34,12 @@ from tt_transformers.modules.tt_ccl import (
     default_topology,
     get_tt_ccl,
 )
-from tt_transformers.tensor_utils import TILE_SIZE, get_out_subblock_w, get_padded_hidden_dim
+from tt_transformers.tensor_utils import (
+    TILE_SIZE,
+    dram_sharded_matmul_num_workers,
+    get_out_subblock_w,
+    get_padded_hidden_dim,
+)
 
 # =============================================================================
 # Top-level config dataclass
@@ -125,6 +130,9 @@ class MLP1DConfig:
     prefill_dram_shard_grid_width: int | None = None
     prefill_ff1_ff3_grid: tuple[int, int] | None = None
     prefill_ff2_grid: tuple[int, int] | None = None
+
+    # Single-chip P150 Llama decode: try 3 then 2 DRAM readers per bank on FF1/FF3 and FF2.
+    p150_dram_reader_search: bool = False
 
     def use_minimal_w2_matmul(self, seq_len: int) -> bool:
         """Whether the W2 down-proj prefill matmul should use minimal_matmul.
@@ -543,8 +551,20 @@ def _dram_shard_core_grid_k_n(k: int, n: int, tile_size: int = TILE_SIZE) -> ttn
     return ttnn.CoreGrid(x=cols, y=rows)
 
 
+def _p150_dram_readers(enabled: bool, n: int, mesh_device) -> int:
+    if not enabled:
+        return 1
+    return dram_sharded_matmul_num_workers(n, mesh_device.dram_grid_size().x)
+
+
 def _dram_matmul_config(
-    m: int, k: int, n: int, num_cores: int, tile_size: int = TILE_SIZE, fused_activation=None
+    m: int,
+    k: int,
+    n: int,
+    num_cores: int,
+    tile_size: int = TILE_SIZE,
+    fused_activation=None,
+    num_workers_per_dram_bank: int = 1,
 ) -> ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig:
     """Create DRAM-sharded matmul program config."""
     return ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
@@ -552,6 +572,7 @@ def _dram_matmul_config(
         per_core_M=math.ceil(m / tile_size),
         per_core_N=math.ceil(n / (tile_size * num_cores)),
         fused_activation=fused_activation,
+        num_workers_per_dram_bank=num_workers_per_dram_bank,
     )
 
 
@@ -822,11 +843,13 @@ def _resolve_mlp1d_config(config: MLP1DConfig) -> MLP1DConfig:
         )
 
     if config.decode_w1_w3_prg_config is None:
+        ff1_n = padded_hidden_dim // num_devices
         to_set["decode_w1_w3_prg_config"] = _dram_matmul_config(
             m=tile_padded_batch_rows,
             k=dim,
-            n=padded_hidden_dim // num_devices,
+            n=ff1_n,
             num_cores=mlp_core_grid.num_cores,
+            num_workers_per_dram_bank=_p150_dram_readers(config.p150_dram_reader_search, ff1_n, mesh_device),
         )
 
     mlp2_core_grid = _dram_shard_core_grid_k_n(padded_hidden_dim // num_devices, dim)
@@ -837,6 +860,7 @@ def _resolve_mlp1d_config(config: MLP1DConfig) -> MLP1DConfig:
             k=padded_hidden_dim // num_devices,
             n=dim,
             num_cores=mlp2_core_grid.num_cores,
+            num_workers_per_dram_bank=_p150_dram_readers(config.p150_dram_reader_search, dim, mesh_device),
         )
 
     if config.decode_mlp2_input_memcfg is None:

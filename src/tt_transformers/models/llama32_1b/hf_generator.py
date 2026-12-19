@@ -20,7 +20,7 @@ from tt_transformers.cache_environment import (
     report_model_preflight,
     resolve_model_cache,
 )
-from tt_transformers.device_utils import cleanup_object_graph
+from tt_transformers.device_utils import cleanup_object_graph, get_device_name
 from tt_transformers.llm_runtime.config import PagedKVCacheConfig, TraceConfig, WarmupConfig, fit_paged_kv_num_blocks
 from tt_transformers.llm_runtime.tensor_resources import attach_cleanup_failures
 from tt_transformers.models.llama3_executor import Llama32_1BExecutor, Llama32_1BExecutorConfig
@@ -180,6 +180,13 @@ def load_tokenizer(hf_model: str, hf_revision: str | None = None):
         stops = getattr(tokenizer, "eos_token_id", None)
         tokenizer.stop_tokens = [] if stops is None else ([stops] if isinstance(stops, int) else list(stops))
     return tokenizer
+
+
+def _max_prefill_chunk_size(mesh_device) -> int:
+    # Single-chip P150 matches the measured Llama-3.2-1B row (128K). Other SKUs keep the 2K cap.
+    if get_device_name(mesh_device) == "P150":
+        return 128 * 1024
+    return 2048
 
 
 def _trace_seq_lens(num_devices: int, max_prefill_chunk_size: int, max_seq_len: int) -> tuple[int, ...]:
@@ -342,7 +349,7 @@ def _load_model(
     tokenizer = load_tokenizer(hf_model, hf_revision)
     model = Llama32_1BTransformer1D(model_config)
     try:
-        max_prefill_chunk_size = 2048
+        max_prefill_chunk_size = _max_prefill_chunk_size(mesh_device)
         runtime_config = Llama32_1BRuntimeConfig(
             model_name=hf_model_name(hf_model),
             model_cache_path=cache_path,
