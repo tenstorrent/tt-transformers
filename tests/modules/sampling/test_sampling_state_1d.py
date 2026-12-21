@@ -17,6 +17,7 @@ import torch
 
 from tt_transformers.modules.lazy_buffer import LazyBuffer
 from tt_transformers.modules.sampling import penalties_1d as penalties_module
+from tt_transformers.modules.sampling import sampling_state_1d as sampling_state_module
 from tt_transformers.modules.sampling.params import PreparedSamplingParams, place_prepared_sampling_params
 from tt_transformers.modules.sampling.penalties_1d import Penalties1D
 from tt_transformers.modules.sampling.sampling_state_1d import SamplingState1D
@@ -216,7 +217,7 @@ class FakeSampling:
         self.released = True
 
 
-def _make_controller(shape=(1, 4), *, penalty_config_updates=None):
+def _make_controller(shape=(1, 4), *, penalty_config_updates=None, history_width=None):
     events = []
     mesh = FakeMesh(shape)
     seed_buffer = FakeBuffer(torch.arange(4, dtype=torch.int32))
@@ -246,6 +247,7 @@ def _make_controller(shape=(1, 4), *, penalty_config_updates=None):
         sampling,
         penalties_factory=penalties_factory,
         seed_manager_factory=lambda sampling_config: FakeSeedManager(sampling_config, events),
+        history_width=history_width,
     )
     return controller, sampling, penalties, events
 
@@ -373,6 +375,49 @@ def test_admit_updates_params_seeds_histories_and_static_identity():
     ]
     assert torch.equal(events[-2][1], prepared.prompt_tokens)
     assert torch.equal(events[-1][1], prepared.output_tokens)
+
+
+@pytest.mark.host
+def test_history_width_gives_the_penalty_history_one_shape_whatever_the_request():
+    """The penalty-mask programs are shaped by the history they are built from.
+    Padded to one width, a new prompt or output length compiles nothing new after
+    warmup, which a traced runtime must not do once capture has run."""
+    controller, _, _, events = _make_controller(history_width=6)
+    state = controller.create_state()
+    events.clear()
+
+    controller.admit(state, _prepared())
+    prompt, output = (event[1] for event in events if event[0] in ("penalty.prompt", "penalty.output_reset"))
+
+    assert prompt.shape == output.shape == (2, 6)
+    assert prompt.tolist() == [[1, 2, -1, -1, -1, -1], [3, -1, -1, -1, -1, -1]]
+    assert output.tolist() == [[7, 8, -1, -1, -1, -1], [9, -1, -1, -1, -1, -1]]
+
+    controller, _, _, events = _make_controller(history_width=6)
+    state = controller.create_state()
+    events.clear()
+    controller.admit(state, replace(_prepared(penalties=False), prompt_tokens=None, output_tokens=None))
+    prompt, output = (event[1] for event in events if event[0] in ("penalty.prompt", "penalty.output_reset"))
+
+    # No history still uploads full-width, all-empty rows rather than skipping the scatter.
+    assert prompt.shape == output.shape == (4, 6)
+    assert bool((prompt == -1).all()) and bool((output == -1).all())
+
+
+@pytest.mark.host
+def test_history_longer_than_the_width_is_rejected(expect_error):
+    controller, _, _, _ = _make_controller(history_width=1)
+    state = controller.create_state()
+
+    with expect_error(ValueError, "more than the history width 1"):
+        controller.admit(state, _prepared())
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("width", [0, -3, True, 2.5])
+def test_history_width_must_be_a_positive_integer(width, expect_error):
+    with expect_error(ValueError, "history_width must be a positive integer"):
+        _make_controller(history_width=width)
 
 
 @pytest.mark.host
@@ -915,13 +960,14 @@ def test_before_after_sampling_enforces_penalty_order_and_exactly_once_update(ex
 
 
 @pytest.mark.host
-def test_atomic_decode_composes_penalties_sampling_seeds_and_history():
+def test_atomic_decode_composes_penalties_sampling_seeds_and_history(monkeypatch):
     controller, sampling, _, events = _make_controller()
     state = controller.create_state()
     prepared = _prepared(log_probs=True)
     controller.admit(state, prepared)
     events.clear()
     k, p, temp = object(), object(), object()
+    monkeypatch.setattr(sampling_state_module.ttnn, "clone", lambda tensor: f"copy-of-{tensor}")
 
     output = controller.decode_forward(
         "logits",
@@ -946,7 +992,52 @@ def test_atomic_decode_composes_penalties_sampling_seeds_and_history():
     assert kwargs["k"] is k and kwargs["p"] is p and kwargs["temp"] is temp
     assert kwargs["seeds"] is sampling.config.seeds.handle
     assert kwargs["enable_log_probs"] == [True, False, False, False]
+    # Penalties rewrite what they are given, and logprobs come from the logits
+    # before any penalty, so this step penalises a copy and samples from it.
+    assert events[2] == ("penalty.decode", "copy-of-logits")
+    assert events[-2][1] == "penalized:copy-of-logits"
+    assert kwargs["log_prob_logits"] == "logits"
     assert state.pending_sample_id is None
+
+
+@pytest.mark.host
+def test_penalised_decode_without_logprobs_penalises_in_place(monkeypatch):
+    controller, _, _, events = _make_controller()
+    state = controller.create_state()
+    prepared = _prepared()
+    controller.admit(state, prepared)
+    events.clear()
+
+    def unexpected_clone(tensor):
+        raise AssertionError("no logprobs: penalties may rewrite the logits in place")
+
+    monkeypatch.setattr(sampling_state_module.ttnn, "clone", unexpected_clone)
+
+    controller.decode_forward(
+        "logits", state, prepared, k=object(), p=object(), temp=object(), positions=(2, 2, -1, -1)
+    )
+
+    assert ("penalty.decode", "logits") in events
+    sampling_call = next(event for event in events if event[0] == "sampling.decode")
+    assert sampling_call[1] == "penalized:logits"
+    assert "log_prob_logits" not in sampling_call[2]
+
+
+@pytest.mark.host
+def test_penalised_prefill_with_logprobs_samples_a_penalised_copy(monkeypatch):
+    controller, _, _, events = _make_controller()
+    state = controller.create_state()
+    prepared = _prepared(log_probs=True)
+    controller.admit_prefill(state, prepared, slots=(0, 1), positions=(5, 7))
+    events.clear()
+    monkeypatch.setattr(sampling_state_module.ttnn, "clone", lambda tensor: f"copy-of-{tensor}")
+
+    controller.prefill_forward("logits", state, prepared, k=object(), p=object(), temp=object())
+
+    assert ("penalty.decode", "copy-of-logits") in events
+    sampling_call = next(event for event in events if event[0] == "sampling.decode")
+    assert sampling_call[1] == "penalized:copy-of-logits"
+    assert sampling_call[2]["log_prob_logits"] == "logits"
 
 
 @pytest.mark.host

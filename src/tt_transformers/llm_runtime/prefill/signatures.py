@@ -20,10 +20,12 @@ PrefillVariant = Literal["regular-single", "regular-batched", "chunked"]
 class PrefillProgramSignature:
     """Material values selecting one eager prefill program variant.
 
-    Active row count is deliberately absent: regular paged fill uses ``-1``
-    skip rows, so all active counts with the same padded geometry execute the
-    same compiled program. Sampling remains material because it changes the
-    postprocessing program family.
+    Active row count is deliberately absent: padded page-table rows are ``-1``,
+    the paged-fill skip sentinel, so all active counts with the same padded
+    geometry share one program variant. Eager execution still fills only the
+    active rows, and each row's KV slice is its own TTNN program, so warmup must
+    first reach a key with every padded row active. Sampling remains material
+    because it changes the postprocessing program family.
     """
 
     operation_variant: PrefillVariant
@@ -175,15 +177,27 @@ def build_trace_signature(
     )
 
 
-def capture_schema_fingerprint(prepared: PreparedPrefill) -> tuple[Any, ...]:
-    """Describe the sampling-free hidden trace allocation."""
+def hidden_trace_signature(prepared: PreparedPrefill) -> PrefillTraceSignature:
+    """Return the sampling-free identity of the prefill hidden body.
 
-    hidden_signature = replace(
+    Sampling runs after the hidden trace replays, so the sampling variants of
+    one body capture the same commands. Keying the trace on this signature
+    captures each body once; each program alias keeps its own postprocess
+    workspace (see `workspace_fingerprint`).
+    """
+
+    return replace(
         prepared.trace_signature,
         sampling_path="logits",
         penalties_enabled=False,
         logprobs_enabled=False,
     )
+
+
+def capture_schema_fingerprint(prepared: PreparedPrefill) -> tuple[Any, ...]:
+    """Describe the sampling-free hidden trace allocation."""
+
+    hidden_signature = hidden_trace_signature(prepared)
     return (
         "prefill-hidden-v2",
         hidden_signature,

@@ -45,6 +45,7 @@ class DecodeProgramSignature:
     device_feedback: bool
     penalties_enabled: bool = False
     logprobs_enabled: bool = False
+    grammar_enabled: bool = False
 
     def key_material(self) -> tuple[tuple[str, Any], ...]:
         material = [
@@ -58,12 +59,33 @@ class DecodeProgramSignature:
             material.append(("penalties_enabled", True))
         if self.logprobs_enabled:
             material.append(("logprobs_enabled", True))
+        if self.grammar_enabled:
+            material.append(("grammar_enabled", True))
         return tuple(material)
 
 
 @dataclass(frozen=True)
+class DecodeBodySignature:
+    """Material identity of the decode model body that sampling tails follow.
+
+    The body runs embedding, layers and LM head into retained logits. Sampling
+    paths, penalties, logprobs and device feedback only change the tail.
+    """
+
+    batch_size: int
+    page_table_width: int
+
+    def key_material(self) -> tuple[tuple[str, Any], ...]:
+        return (
+            ("operation", "decode-body"),
+            ("batch_size", self.batch_size),
+            ("page_table_width", self.page_table_width),
+        )
+
+
+@dataclass(frozen=True)
 class DecodeTraceSignature:
-    """Material identity of one full-step decode trace."""
+    """Material identity of one decode tail trace, which replays after its body."""
 
     batch_size: int
     page_table_width: int
@@ -71,6 +93,7 @@ class DecodeTraceSignature:
     device_feedback: bool
     penalties_enabled: bool = False
     logprobs_enabled: bool = False
+    grammar_enabled: bool = False
 
     def key_material(self) -> tuple[tuple[str, Any], ...]:
         material = [
@@ -84,6 +107,8 @@ class DecodeTraceSignature:
             material.append(("penalties_enabled", True))
         if self.logprobs_enabled:
             material.append(("logprobs_enabled", True))
+        if self.grammar_enabled:
+            material.append(("grammar_enabled", True))
         return tuple(material)
 
 
@@ -125,6 +150,13 @@ class PreparedDecode:
     reset_batch: bool
     device_feedback: bool
     page_table_changed: bool
+    reload_inputs: bool | None = None
+    reload_page_table: bool = False
+    reload_sampling_params: bool = False
+    reset_sampling_state: bool = False
+    slot_remap: Any = None
+    # Sample through the staged grammar mask (vLLM structured outputs).
+    grammar: bool = False
 
     @property
     def sampling_values(self):
@@ -162,12 +194,29 @@ class DecodeRefreshPolicy:
 
 
 @dataclass(frozen=True)
+class DecodeBodyPlan:
+    """Callbacks for the shared body trace of a `DecodeCapturePlan`."""
+
+    signature: DecodeBodySignature
+    prepare_inputs: Any
+    capture: Any
+
+
+@dataclass(frozen=True)
 class DecodeCapturePlan:
-    """Operation callbacks consumed by the trace compiler by duck typing."""
+    """Operation callbacks consumed by the trace compiler by duck typing.
+
+    The plan is a sampling tail: ``prepare_inputs`` takes its body's persistent
+    inputs and ``capture`` takes those and the body's logits.
+    """
 
     prepare_inputs: Any
     capture: Any
+    body: DecodeBodyPlan
     refresh_policy: DecodeRefreshPolicy = DecodeRefreshPolicy()
+    prepare_capture: Any = None
+    prime: Any = None
+    release_prime_output: Any = None
 
 
 @dataclass(frozen=True)
@@ -176,8 +225,12 @@ class DecodePersistentInputs:
     kpt: tuple[Any, Any, Any] | None
     kpt_signature: list[Any] | None = None
     seed_buffer: Any | None = None
+    # A tail refreshes and feeds back into its body's inputs, which the body owns.
+    owns_device_inputs: bool = True
 
     def owned_tensor_values(self) -> tuple[Any, ...]:
+        if not self.owns_device_inputs:
+            return (self.kpt,)
         return self.device_inputs.values(), self.kpt
 
 
@@ -189,6 +242,34 @@ class DecodeOutputLease:
     pending: PendingRead | None = None
     released: bool = False
     deallocated_tensor_ids: set[int] = field(default_factory=set, repr=False)
+
+
+@dataclass(eq=False)
+class DeferredDecode:
+    """A decode forward whose device sampling waits for the step's grammar mask.
+
+    vLLM fills structured-output masks after it submits the forward, so the
+    forward runs first and returns this payload, and ``sample_deferred_decode``
+    samples it once. The payload is opaque to callers.
+    """
+
+    owner: Any
+    request: dict[str, Any]
+    forward: PreparedDecode
+    logits: Any
+    device_inputs: Any = None
+    consumed: bool = False
+
+
+def snapshot_deferred_request(request: dict[str, Any]) -> dict[str, Any]:
+    """Copy a deferred forward's host tensors, so sample time prepares what the body ran with.
+
+    Sample time prepares the request again; a caller that reused or changed a
+    tensor in between would otherwise give the tail other positions or another
+    page table than the body.
+    """
+
+    return {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in request.items()}
 
 
 @dataclass(frozen=True)
@@ -212,6 +293,8 @@ class DecodeRuntimeConfig:
     position_feedback_capable: bool
     sampling_state_controller: Any
     sampling_state: Any
+    # Distinct salts for simultaneous equal explicit seeds (see SeedManager1D).
+    salt_duplicate_seeds: bool = True
 
     def __post_init__(self) -> None:
         _validate_resolved_decode_config(self)
@@ -228,6 +311,7 @@ class DecodeRuntimeConfig:
         force_greedy_top_k: bool = False,
         sampling_state_controller: Any = None,
         sampling_state: Any = None,
+        salt_duplicate_seeds: bool = True,
     ) -> DecodeRuntimeConfig:
         if not isinstance(output_reader, OutputReader):
             raise TypeError("output_reader must be an OutputReader")
@@ -243,6 +327,11 @@ class DecodeRuntimeConfig:
             raise TypeError("device_sampling_enabled must be bool")
         if not isinstance(force_greedy_top_k, bool):
             raise TypeError("force_greedy_top_k must be bool")
+        if not isinstance(salt_duplicate_seeds, bool):
+            raise TypeError("salt_duplicate_seeds must be bool")
+        seed_manager = getattr(sampling_state_controller, "seed_manager", None)
+        if seed_manager is not None and seed_manager.salt_duplicate_seeds is not salt_duplicate_seeds:
+            raise ValueError("the sampling state controller's seed manager must use the decode salting policy")
         _validate_page_table_layout(page_table_layout)
 
         try:
@@ -304,6 +393,7 @@ class DecodeRuntimeConfig:
             sampling_state_controller=sampling_state_controller,
             sampling_state=sampling_state,
             page_table_layout_ceiling=page_table_layout,
+            salt_duplicate_seeds=salt_duplicate_seeds,
         )
 
     def with_page_table_layout(self, layout: PageTableLayout) -> DecodeRuntimeConfig:
@@ -339,11 +429,18 @@ class DecodeRuntime:
     stream must keep prefill on the logits path and begin sampling in decode.
     """
 
+    # Deferred device sampling state; class defaults keep partially built runtimes valid.
+    _grammar_enabled = False
+    _pending_deferred: DeferredDecode | None = None
+
     def __init__(self, config: DecodeRuntimeConfig):
         if not isinstance(config, DecodeRuntimeConfig):
             raise TypeError("config must be a DecodeRuntimeConfig")
         self.config = config
         self._previous_page_table: torch.Tensor | None = None
+        self._resident_sampling: PreparedSamplingParams | None = None
+        self._resident_feedback = False
+        self._submission_failed = False
         self._normalization_source: torch.Tensor | None = None
         self._normalization_copy_blocks: tuple[int, ...] | None = None
         self._normalization_layout: tuple[int, int, int] | None = None
@@ -351,6 +448,8 @@ class DecodeRuntime:
         self._external_by_raw_id: dict[int, DecodeOutputLease] = {}
         self._external_by_host_id: dict[int, DecodeOutputLease] = {}
         self._transient_orphans: list[TensorResourceOrphan] = []
+        self._grammar_enabled = False
+        self._pending_deferred = None
         self._sampling_state_controller = config.sampling_state_controller
         self._sampling_state = config.sampling_state
         sampling_config = getattr(getattr(config.model, "sampling", None), "config", None)
@@ -361,7 +460,7 @@ class DecodeRuntime:
         self._seed_manager = (
             self._sampling_state_controller.seed_manager
             if self._sampling_state_controller is not None
-            else SeedManager1D(sampling_config)
+            else SeedManager1D(sampling_config, salt_duplicate_seeds=config.salt_duplicate_seeds)
             if config.device_sampling_enabled and has_mutable_seed_buffer
             else None
         )
@@ -399,16 +498,62 @@ class DecodeRuntime:
         output_tokens: Any = None,
         slot_remap: Any = None,
         reset_batch: bool = False,  # ↓ State transition
+        reload_inputs: bool | None = None,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
+        grammar: bool = False,  # ↓ Deferred device sampling
+        deferred_forward: bool = False,
     ) -> PreparedDecode:
-        """Normalize one host decode request into an immutable prepared value."""
+        """Normalize one host decode request into an immutable prepared value.
+
+        ``deferred_forward`` prepares only the model body of a deferred decode:
+        sampling parameters arrive later, at ``sample_deferred_decode``, which
+        prepares the whole request again with them and ``grammar=True``.
+        """
 
         self._ensure_usable()
         self._validate_inputs(tokens, start_pos, page_table)
         self._validate_sampling_request(sampling_params)
+        _validate_reload_commands(
+            reload_inputs, reload_page_table, reload_sampling_params, reset_sampling_state, reset_batch
+        )
+        if deferred_forward:
+            if sampling_params is not None or grammar:
+                raise ValueError("a deferred forward takes its sampling parameters at sample time")
+            if not self.config.device_sampling_enabled:
+                raise ValueError("deferred decode requires device sampling")
+            if reload_inputs is False and not self._resident_feedback:
+                raise ValueError("resident decode requires a previous submitted device-feedback decode")
+        else:
+            if reload_inputs is False and (sampling_params is None or not self._resident_feedback):
+                raise ValueError("resident decode requires a previous submitted device-feedback decode")
+            if sampling_params is None and (reload_sampling_params or reset_sampling_state):
+                raise ValueError("sampling commands require device sampling parameters")
+        if grammar:
+            if not self._grammar_enabled:
+                raise RuntimeError("grammar sampling requires enable_grammar() first")
+            if sampling_params is None:
+                raise ValueError("grammar sampling requires device sampling parameters")
+        normalized_remap = _normalize_decode_slot_remap(
+            slot_remap,
+            lane_capacity=self.config.lane_capacity,
+            sampling_batch_size=self.config.sampling_batch_size,
+        )
+        if reload_inputs is False and normalized_remap is not None:
+            raise ValueError("slot_remap requires reload_inputs=True for resident forward buffers")
         feedback = self._classify_feedback(sampling_params)
         prepared_sampling = None
-        if sampling_params is not None:
-            active_slots = tuple(slot for slot, position in enumerate(start_pos) if int(position) >= 0)
+        if sampling_params is not None and (
+            reload_inputs is None or reload_sampling_params or self._resident_sampling is None
+        ):
+            if reload_inputs is False:
+                resident = self._resident_sampling
+                if resident is None:
+                    raise RuntimeError("resident decode has no sampling parameters")
+                active_slots = tuple(slot for slot, active in enumerate(resident.active_mask) if active)
+            else:
+                active_slots = tuple(slot for slot, position in enumerate(start_pos) if int(position) >= 0)
             if not active_slots:
                 raise ValueError("decode sampling requires at least one active slot")
             request_sampling = slice_sampling_params(sampling_params, active_slots)
@@ -427,21 +572,56 @@ class DecodeRuntime:
                     active_slots=active_slots,
                     lane_capacity=self.config.lane_capacity,
                 ),
-                slot_remap=_normalize_decode_slot_remap(
-                    slot_remap,
-                    lane_capacity=self.config.lane_capacity,
-                    sampling_batch_size=self.config.sampling_batch_size,
-                ),
+                slot_remap=normalized_remap,
             )
             prepared_sampling = place_prepared_sampling_params(
                 prepared_sampling,
                 active_slots,
             )
-        normalized = self._normalize_page_table(
-            page_table,
-            start_pos,
-            allow_one_step_feedback_lag=feedback,
-        )
+        if reload_inputs is not None and sampling_params is not None and not reload_sampling_params:
+            if self._resident_sampling is not None:
+                prepared_sampling = (
+                    _remap_sampling_params(self._resident_sampling, normalized_remap)
+                    if normalized_remap is not None
+                    else dataclasses.replace(self._resident_sampling, slot_remap=None)
+                )
+                if prepared_sampling is None:
+                    raise ValueError("sampling remap removed every active row")
+                if reload_inputs:
+                    active_mask = tuple(int(position) >= 0 for position in start_pos)
+                    active_mask += (False,) * (prepared_sampling.batch_size - len(active_mask))
+                    if not any(active_mask):
+                        raise ValueError("decode sampling requires at least one active slot")
+                    if active_mask != prepared_sampling.active_mask and not reset_sampling_state:
+                        raise ValueError("sampling membership changed without reset_sampling_state=True")
+                    prepared_sampling = dataclasses.replace(
+                        prepared_sampling, active_mask=active_mask, active_rows=sum(active_mask)
+                    )
+                if reset_sampling_state:
+                    prepared_sampling = dataclasses.replace(
+                        prepared_sampling, prompt_tokens=prompt_tokens, output_tokens=output_tokens
+                    )
+        if reload_inputs is None:
+            normalized = self._normalize_page_table(
+                page_table,
+                start_pos,
+                allow_one_step_feedback_lag=feedback,
+            )
+        elif reload_inputs or reload_page_table:
+            if reload_inputs:
+                for row, position in enumerate(start_pos):
+                    required = _num_blocks(max(0, int(position) + 1), self.config.page_table_layout.block_size)
+                    if required > self.config.page_table_layout.raw_capacity_width:
+                        raise ValueError("decode position exceeds the configured paged-KV capacity")
+                    if required > int(page_table.shape[1]):
+                        raise ValueError(f"page table is too narrow for decode row {row}")
+            normalized = self._normalize_scheduler_page_table(page_table)
+        else:
+            if self._previous_page_table is None:
+                raise RuntimeError("resident decode has no page table")
+            normalized = self._previous_page_table
+        if grammar and prepared_sampling is not None and prepared_sampling.log_probs_enabled:
+            raise ValueError("device grammar sampling does not support logprobs")
         return PreparedDecode(
             tokens=tokens,
             start_pos=start_pos,
@@ -454,6 +634,12 @@ class DecodeRuntime:
             page_table_changed=(
                 self._previous_page_table is None or not torch.equal(self._previous_page_table, normalized)
             ),
+            reload_inputs=reload_inputs,
+            reload_page_table=reload_page_table,
+            reload_sampling_params=reload_sampling_params,
+            reset_sampling_state=reset_sampling_state,
+            slot_remap=normalized_remap,
+            grammar=bool(grammar),
         )
 
     def program_signature(self, prepared: PreparedDecode) -> DecodeProgramSignature:
@@ -474,7 +660,15 @@ class DecodeRuntime:
             penalties_enabled=program.penalties_enabled,
             logprobs_enabled=program.logprobs_enabled,
             device_feedback=program.device_feedback,
+            grammar_enabled=program.grammar_enabled,
         )
+
+    def body_signature(self, prepared: PreparedDecode) -> DecodeBodySignature:
+        """Return the identity of the body trace a prepared request's tail follows."""
+
+        self._require_prepared(prepared)
+        program = self._program_signature(prepared)
+        return DecodeBodySignature(batch_size=program.batch_size, page_table_width=program.page_table_width)
 
     def invoke(
         self,
@@ -487,6 +681,10 @@ class DecodeRuntime:
 
         self._ensure_usable()
         self._require_prepared(prepared)
+        if prepared.reload_inputs is False:
+            raise ValueError("eager decode requires reload_inputs=True")
+        if count_tokens:
+            self.validate_submission(prepared)
         host_inputs = self._prepare_inputs_host(prepared)
         device_inputs, kpt = self._stage_inputs_and_kpt(host_inputs, prepared)
         owned = (device_inputs, kpt)
@@ -507,7 +705,16 @@ class DecodeRuntime:
                     # manager a temporary replacement batch so its normal
                     # strict serving checks do not mistake synthetic warmup
                     # rows for live requests.
-                    self._refresh_sampling_seeds(dataclasses.replace(prepared, reset_batch=True))
+                    self._refresh_sampling_seeds(
+                        dataclasses.replace(
+                            prepared,
+                            reset_batch=True,
+                            reload_inputs=None,
+                            reload_page_table=False,
+                            reload_sampling_params=False,
+                            reset_sampling_state=False,
+                        )
+                    )
             else:
                 self._refresh_sampling_seeds(prepared)
             with _validate_module_inputs(self.config.model):
@@ -516,10 +723,12 @@ class DecodeRuntime:
                     prepared,
                     kpt,
                     device_feedback=device_feedback and prepared.device_feedback,
-                    count_tokens=count_tokens,
-                    advance_seeds=count_tokens,
+                    count_tokens=count_tokens or self._sampling_state_controller is not None,
+                    advance_seeds=False,
                 )
         except BaseException as primary:
+            if count_tokens:
+                self.invalidate_after_failed_submission()
             if compile_only_state:
                 try:
                     self._reset_compile_only_sampling_state()
@@ -530,7 +739,8 @@ class DecodeRuntime:
             raise
         if compile_only_state:
             self._reset_compile_only_sampling_state()
-        self._note_submitted(prepared)
+        if count_tokens:
+            self._note_submitted(prepared, feedback=device_feedback and prepared.device_feedback)
         return InvocationResult(
             value=output,
             owned=(output, owned),
@@ -538,30 +748,55 @@ class DecodeRuntime:
         )
 
     def capture_plan(self, prepared: PreparedDecode) -> DecodeCapturePlan:
-        """Describe persistent inputs and capture work for one decode trace."""
+        """Describe persistent inputs and capture work for one decode tail and its body.
+
+        The body trace runs the model into logits it retains; the tail trace
+        samples from them and writes device feedback into the body's inputs.
+        Every tail of one body shares those inputs, so a tail switch keeps the
+        resident tokens and positions.
+        """
 
         self._require_prepared(prepared)
 
-        def prepare_inputs() -> DecodePersistentInputs:
+        def reset_sampling_state() -> None:
             if self._sampling_state_controller is not None and prepared.prepared_sampling is not None:
                 self._sampling_state_controller.reset(
                     self._sampling_state,
                     dataclasses.replace(prepared.prepared_sampling, slot_remap=None),
                 )
-            host_inputs = self._prepare_inputs_host(prepared)
-            device_inputs, kpt = self._stage_inputs_and_kpt(host_inputs, prepared)
+
+        def prepare_body_inputs() -> DecodePersistentInputs:
+            device_inputs = self._stage_inputs(self._prepare_inputs_host(prepared))
+            return DecodePersistentInputs(device_inputs=device_inputs, kpt=None)
+
+        def capture_body(persistent: Any) -> Any:
+            return self._run_model(_persistent_values(persistent).device_inputs)
+
+        def prepare_inputs(body: Any) -> DecodePersistentInputs:
+            reset_sampling_state()
+            kpt = self._make_device_kpt(prepared)
             sampling = prepared.prepared_sampling
             signature = [(sampling.top_k, sampling.top_p, sampling.temperature)] if kpt is not None else None
             return DecodePersistentInputs(
-                device_inputs=device_inputs,
+                device_inputs=_persistent_values(body).device_inputs,
                 kpt=kpt,
                 kpt_signature=signature,
                 seed_buffer=self._seed_device_handle(),
+                owns_device_inputs=False,
             )
 
-        def capture(persistent: Any) -> Any:
+        def prepare_capture(_persistent: Any) -> None:
+            sampling = prepared.prepared_sampling
+            if self._sampling_state_controller is not None and sampling is not None:
+                self._sampling_state.static_identity = self._sampling_state_controller.static_identity(sampling)
+                self._sampling_state.active_mask = sampling.active_mask
+
+        def capture(persistent: Any, logits: Any) -> Any:
             values = _persistent_values(persistent)
-            return self._run_body(
+            # The penalty-count update stays inside the tail, so every replay
+            # counts the token it samples.
+            return self._run_tail(
+                logits,
                 values.device_inputs,
                 prepared,
                 values.kpt,
@@ -569,7 +804,48 @@ class DecodeRuntime:
                 advance_seeds=False,
             )
 
-        return DecodeCapturePlan(prepare_inputs=prepare_inputs, capture=capture)
+        def prime(persistent: Any) -> Any:
+            # The trace compiler prepares every trace's inputs before the first
+            # capture, and each preparation resets the one sampling state to its
+            # own static identity. Reset it again for this trace just before its
+            # capture begins, outside the capture: the reset writes to the device.
+            reset_sampling_state()
+            sampling = prepared.prepared_sampling
+            if sampling is None or not sampling.penalties_enabled or self._sampling_state_controller is None:
+                return None
+            # Compile-only warmup does not count the sampled token, so the ops
+            # that update the penalty history have never run. Run the body once
+            # outside the capture so none of them is first launched inside it,
+            # then reset the state to drop the token that run counted.
+            values = _persistent_values(persistent)
+            try:
+                return self._run_body(
+                    values.device_inputs,
+                    prepared,
+                    values.kpt,
+                    # Feedback would write the sampled token into the persistent
+                    # inputs the capture is about to record.
+                    device_feedback=False,
+                    count_tokens=True,
+                    advance_seeds=False,
+                )
+            finally:
+                reset_sampling_state()
+
+        return DecodeCapturePlan(
+            prepare_inputs=prepare_inputs,
+            prepare_capture=prepare_capture,
+            capture=capture,
+            body=DecodeBodyPlan(
+                signature=self.body_signature(prepared),
+                prepare_inputs=prepare_body_inputs,
+                capture=capture_body,
+            ),
+            prime=prime,
+            release_prime_output=lambda output: (
+                self._release_or_retain_transient((output,)) if output is not None else []
+            ),
+        )
 
     def refresh_trace(
         self,
@@ -588,14 +864,23 @@ class DecodeRuntime:
             host_inputs = self._prepare_inputs_host(prepared)
             _copy_host_to_device(host_inputs.values(), values.device_inputs.values())
         elif bool(decision.page_table):
-            host_inputs = self._prepare_inputs_host(prepared)
-            ttnn.copy_host_to_device_tensor(host_inputs.page_table, values.device_inputs.page_table)
+            page_table = self._prepare_page_table_host(prepared.page_table)
+            ttnn.copy_host_to_device_tensor(page_table, values.device_inputs.page_table)
+        self._refresh_trace_kpt(values, prepared)
+
+    def _refresh_trace_kpt(self, values: DecodePersistentInputs, prepared: PreparedDecode) -> None:
         if prepared.sampling_path == "topk":
             sampling = prepared.prepared_sampling
             if sampling is None:
                 raise RuntimeError("top-k decode trace is missing prepared sampling parameters")
             signature = sampling.top_k, sampling.top_p, sampling.temperature
-            if values.kpt_signature is None or values.kpt_signature[0] != signature:
+            # Each trace owns its K/P/T buffers. Restore accepted resident
+            # parameters after a remap or trace switch. prepare() ignores new
+            # caller values unless reload_sampling_params was commanded.
+            refresh = (
+                prepared.reload_sampling_params or values.kpt_signature is None or values.kpt_signature[0] != signature
+            )
+            if refresh:
                 self._refresh_kpt(values.kpt, prepared)
                 if values.kpt_signature is not None:
                     values.kpt_signature[0] = signature
@@ -607,14 +892,25 @@ class DecodeRuntime:
         self._require_prepared(prepared)
         self._note_submitted(prepared)
 
+    def invalidate_after_failed_submission(self) -> None:
+        """Block retries that could repeat a partially applied remap or sample."""
+
+        self._submission_failed = True
+
+    def validate_submission(self, prepared: PreparedDecode) -> None:
+        """Reject unsupported sampling transitions before device or slot mutation."""
+
+        self._ensure_usable()
+        if getattr(prepared, "reload_inputs", None) is not None:
+            self._validate_sampling_v1(prepared)
+
     def consume(self, result: InvocationResult, *, read_from_device: bool = True) -> Any:
         """Read and normalize an invocation or transfer it to an external lease."""
         if not isinstance(result, InvocationResult):
             raise TypeError("result must be an InvocationResult")
         if not read_from_device:
-            if result.owned is not None:
-                lease = DecodeOutputLease(raw_value=result.value, owned_values=result.owned)
-                self._external_by_raw_id[id(result.value)] = lease
+            lease = DecodeOutputLease(raw_value=result.value, owned_values=result.owned)
+            self._external_by_raw_id[id(result.value)] = lease
             return result.value
         try:
             host = self.config.output_reader.read(result.value, blocking=True)
@@ -623,11 +919,13 @@ class DecodeRuntime:
                 is_tokens=result.is_tokens,
             )
         except BaseException as primary:
+            self.invalidate_after_failed_submission()
             failures = self._release_or_retain_transient(result.owned)
             attach_cleanup_failures(primary, failures)
             raise
         failures = self._release_or_retain_transient(result.owned)
         if failures:
+            self.invalidate_after_failed_submission()
             raise_cleanup_failures(failures)
         return normalized
 
@@ -644,11 +942,26 @@ class DecodeRuntime:
             lease.host_value = pending.value
             lease.pending = pending
             self._external_by_host_id[id(pending.value)] = lease
+            if lease.owned_values is None:
+                # The copy and the next replay use CQ0. Once the copy is queued,
+                # its host destination owns this result and replay can proceed.
+                self._external_by_raw_id.pop(id(tt_out), None)
         return pending.value, list(pending.events)
 
     def process_decode_output_host(self, tt_out: Any, *, is_tokens: bool = False) -> tuple[Any, Any]:
-        """Complete and normalize a host value returned by async decode read."""
+        """Complete and normalize a host value returned by async decode read.
 
+        A synchronous caller may hand back the raw device output of
+        ``decode_forward(..., read_from_device=False)`` without calling
+        `read_decode_output` first. That output is read here, blocking, and
+        its lease is released so the next trace replay is not refused.
+        """
+
+        raw_lease = self._external_by_raw_id.get(id(tt_out))
+        if raw_lease is not None and raw_lease.raw_value is tt_out:
+            host = self.config.output_reader.read(tt_out, blocking=True)
+            self._release_external_lease(raw_lease)
+            return self._normalize_host_output(host, is_tokens=is_tokens)
         completed = self.config.output_reader.complete(tt_out)
         self._release_external_lease(self._external_by_host_id.get(id(tt_out)))
         return self._normalize_host_output(completed, is_tokens=is_tokens)
@@ -657,7 +970,10 @@ class DecodeRuntime:
         """Synchronize and release every outstanding externally owned output."""
 
         failures = []
-        for lease in tuple(self._external_by_raw_id.values()):
+        leases = {
+            id(lease): lease for lease in (*self._external_by_raw_id.values(), *self._external_by_host_id.values())
+        }
+        for lease in tuple(leases.values()):
             try:
                 if lease.pending is None:
                     ttnn.synchronize_device(self.config.mesh_device)
@@ -667,12 +983,170 @@ class DecodeRuntime:
         if failures:
             raise_cleanup_failures(failures)
 
+    def ensure_trace_safe(self) -> None:
+        """Reject replay until raw trace output is copied and eager buffers are released."""
+
+        self._ensure_usable()
+        if self._external_by_raw_id:
+            raise RuntimeError("read outstanding decode outputs before trace replay")
+        if any(lease.owned_values is not None for lease in self._external_by_host_id.values()):
+            raise RuntimeError("complete eager decode readback before trace replay")
+
     def cleanup_transients(self) -> None:
         """Retry every transient tensor release that previously failed."""
 
-        failures = release_orphans(self._transient_orphans)
+        failures = []
+        pending = self._pending_deferred
+        if pending is not None:
+            # Cleanup ends the runtime; an unsampled eager body still owns its inputs.
+            self._pending_deferred = None
+            pending.consumed = True
+            failures.extend(self._release_or_retain_transient((pending.device_inputs,)))
+        failures.extend(release_orphans(self._transient_orphans))
         if failures:
             raise_cleanup_failures(failures)
+
+    # Deferred device sampling (vLLM structured outputs)
+
+    @property
+    def grammar_enabled(self) -> bool:
+        return self._grammar_enabled
+
+    def enable_grammar(self) -> None:
+        """Allocate the sampler's grammar mask buffer; call before any trace capture.
+
+        Raises ``ValueError`` when the sampler's vocab layout cannot apply a mask.
+        """
+
+        sampling = getattr(self.config.model, "sampling", None)
+        if not self.config.device_sampling_enabled or sampling is None:
+            raise ValueError("device grammar sampling requires device sampling")
+        sampling.enable_device_grammar()
+        self._grammar_enabled = True
+
+    def validate_grammar_mask(self, grammar_bitmask: Any) -> None:
+        """Reject a malformed mask before any sampler state changes."""
+
+        if grammar_bitmask is not None:
+            self.config.model.sampling.validate_grammar_bitmask(grammar_bitmask)
+
+    def stage_grammar_mask(self, grammar_bitmask: Any) -> None:
+        """Copy one step's mask into the persistent buffer; ``None`` stages all-allowed."""
+
+        self.config.model.sampling.update_grammar_bitmask(grammar_bitmask)
+
+    @property
+    def deferred_pending(self) -> bool:
+        return self._pending_deferred is not None
+
+    def require_no_pending_deferred(self) -> None:
+        if self._pending_deferred is not None:
+            raise RuntimeError("a deferred decode is pending; sample it with sample_deferred_decode() first")
+
+    def begin_deferred(self, payload: DeferredDecode) -> None:
+        """Record the one pending deferred decode."""
+
+        self.require_no_pending_deferred()
+        self._pending_deferred = payload
+
+    def take_deferred(self, payload: Any) -> DeferredDecode:
+        """Consume the pending payload once; a stale one raises and leaves it pending."""
+
+        self._ensure_usable()
+        if not isinstance(payload, DeferredDecode) or payload.consumed or payload is not self._pending_deferred:
+            raise RuntimeError("deferred decode payload is stale or was already sampled")
+        payload.consumed = True
+        self._pending_deferred = None
+        return payload
+
+    def invoke_deferred_body(self, forward: PreparedDecode) -> tuple[DecodeDeviceInputs, Any]:
+        """Stage inputs and run the model body eagerly; return the inputs and its logits."""
+
+        self._ensure_usable()
+        self._require_prepared(forward)
+        if forward.reload_inputs is False:
+            raise ValueError("eager decode requires reload_inputs=True")
+        device_inputs = self._stage_inputs(self._prepare_inputs_host(forward))
+        try:
+            with _validate_module_inputs(self.config.model):
+                logits = self._run_model(device_inputs)
+        except BaseException as primary:
+            self.invalidate_after_failed_submission()
+            attach_cleanup_failures(primary, self._release_or_retain_transient((device_inputs,)))
+            raise
+        return device_inputs, logits
+
+    def sample_deferred_eager(
+        self, payload: DeferredDecode, prepared: PreparedDecode, grammar_bitmask: Any
+    ) -> InvocationResult:
+        """Stage the mask and sample an eager deferred body; the tail owns its inputs from here."""
+
+        device_inputs, payload.device_inputs = payload.device_inputs, None
+        try:
+            self.validate_grammar_mask(grammar_bitmask)
+            self.stage_grammar_mask(grammar_bitmask)
+        except BaseException as primary:
+            self.invalidate_after_failed_submission()
+            attach_cleanup_failures(primary, self._release_or_retain_transient((device_inputs,)))
+            raise
+        return self.invoke_deferred_tail(prepared, device_inputs, payload.logits)
+
+    def abandon_deferred(self, payload: DeferredDecode, primary: BaseException) -> None:
+        """Latch the runtime after a deferred decode failed once its body ran."""
+
+        self.invalidate_after_failed_submission()
+        if payload.device_inputs is not None:
+            inputs, payload.device_inputs = payload.device_inputs, None
+            attach_cleanup_failures(primary, self._release_or_retain_transient((inputs,)))
+
+    def invoke_deferred_tail(
+        self, prepared: PreparedDecode, device_inputs: DecodeDeviceInputs, logits: Any
+    ) -> InvocationResult:
+        """Sample an eager deferred body exactly as `invoke` samples its own body."""
+
+        self._require_prepared(prepared)
+        kpt = None
+        try:
+            self.validate_submission(prepared)
+            kpt = self._make_device_kpt(prepared)
+            self._refresh_sampling_seeds(prepared)
+            with _validate_module_inputs(self.config.model):
+                output = self._run_tail(
+                    logits,
+                    device_inputs,
+                    prepared,
+                    kpt,
+                    device_feedback=False,
+                    count_tokens=True,
+                    advance_seeds=False,
+                )
+        except BaseException as primary:
+            self.invalidate_after_failed_submission()
+            attach_cleanup_failures(primary, self._release_or_retain_transient((device_inputs, kpt)))
+            raise
+        self._note_submitted(prepared, feedback=False)
+        return InvocationResult(value=output, owned=(output, (device_inputs, kpt)), is_tokens=True)
+
+    def refresh_trace_inputs(self, artifact: Any, prepared: PreparedDecode, decision: Any) -> None:
+        """Forward half of `refresh_trace`: copy the body's host inputs or page table."""
+
+        self._require_prepared(prepared)
+        values = _persistent_values(artifact)
+        if bool(decision.full):
+            host_inputs = self._prepare_inputs_host(prepared)
+            _copy_host_to_device(host_inputs.values(), values.device_inputs.values())
+        elif bool(decision.page_table):
+            page_table = self._prepare_page_table_host(prepared.page_table)
+            ttnn.copy_host_to_device_tensor(page_table, values.device_inputs.page_table)
+
+    def refresh_trace_sampling(self, artifact: Any, prepared: PreparedDecode) -> None:
+        """Sample half of `refresh_trace`: slot remap, seeds and K/P/T of one tail."""
+
+        self._require_prepared(prepared)
+        values = _persistent_values(artifact)
+        self._validate_trace_seed_handle(values)
+        self._refresh_sampling_seeds(prepared)
+        self._refresh_trace_kpt(values, prepared)
 
     # Private implementation
 
@@ -713,10 +1187,14 @@ class DecodeRuntime:
                 prepared.prepared_sampling.log_probs_enabled if prepared.prepared_sampling is not None else False
             ),
             device_feedback=prepared.device_feedback,
+            grammar_enabled=prepared.grammar,
         )
 
-    def _note_submitted(self, prepared: PreparedDecode) -> None:
+    def _note_submitted(self, prepared: PreparedDecode, *, feedback: bool | None = None) -> None:
         self._previous_page_table = prepared.page_table.clone()
+        self._resident_feedback = prepared.device_feedback if feedback is None else feedback
+        if prepared.prepared_sampling is not None:
+            self._resident_sampling = dataclasses.replace(prepared.prepared_sampling, slot_remap=None)
 
     def _normalize_host_output(self, host_output: Any, *, is_tokens: bool) -> tuple[Any, Any]:
         if isinstance(host_output, tuple):
@@ -729,6 +1207,23 @@ class DecodeRuntime:
             tokens = _process_output_tokens(output, self.config.lane_capacity, self.config.cluster_shape)
             return tokens.to(torch.int64), _process_sampled_log_probs(log_probs, self.config.lane_capacity)
         return self._convert_logits(output), log_probs
+
+    def _normalize_scheduler_page_table(self, page_table: torch.Tensor) -> torch.Tensor:
+        """Copy scheduler-owned block mappings without consulting host positions."""
+
+        layout = self.config.page_table_layout
+        width = min(int(page_table.shape[1]), layout.raw_capacity_width)
+        normalized = torch.zeros(
+            (int(page_table.shape[0]), layout.decode_width), dtype=torch.int32, device=page_table.device
+        )
+        normalized[:, :width] = page_table[:, :width].to(torch.int32)
+        return normalized
+
+    def _prepare_page_table_host(self, page_table: torch.Tensor):
+        mapper = ttnn.ShardTensor2dMesh(
+            self.config.mesh_device, dims=(None, None), mesh_shape=self.config.cluster_shape
+        )
+        return ttnn.from_torch(page_table, device=None, dtype=ttnn.int32, mesh_mapper=mapper)
 
     def _normalize_page_table(self, page_table, start_pos, *, allow_one_step_feedback_lag):
         layout = self.config.page_table_layout
@@ -794,11 +1289,13 @@ class DecodeRuntime:
         page_table = ttnn.from_torch(prepared.page_table, device=None, dtype=ttnn.int32, mesh_mapper=mapper)
         return DecodeHostInputs(tokens_tt, positions, rotary, page_table)
 
+    def _stage_inputs(self, host_inputs) -> DecodeDeviceInputs:
+        return DecodeDeviceInputs(*_copy_host_to_device(host_inputs.values(), mesh_device=self.config.mesh_device))
+
     def _stage_inputs_and_kpt(self, host_inputs, prepared):
         device_inputs = None
         try:
-            raw = _copy_host_to_device(host_inputs.values(), mesh_device=self.config.mesh_device)
-            device_inputs = DecodeDeviceInputs(*raw)
+            device_inputs = self._stage_inputs(host_inputs)
             kpt = self._make_device_kpt(prepared)
         except BaseException as primary:
             failures = self._release_or_retain_transient(device_inputs)
@@ -816,14 +1313,38 @@ class DecodeRuntime:
         count_tokens=True,
         advance_seeds=True,
     ):
+        return self._run_tail(
+            self._run_model(inputs),
+            inputs,
+            prepared,
+            kpt,
+            device_feedback=device_feedback,
+            count_tokens=count_tokens,
+            advance_seeds=advance_seeds,
+        )
+
+    def _run_model(self, inputs):
         model = self.config.model
         rot_mats = model.rope_setup.decode_forward(inputs.rotary_indices)
-        logits = model.decode_forward(
+        return model.decode_forward(
             model.embed_decode(inputs.tokens),
             inputs.positions,
             rot_mats,
             page_table=inputs.page_table,
         )
+
+    def _run_tail(
+        self,
+        logits,
+        inputs,
+        prepared,
+        kpt,
+        *,
+        device_feedback,
+        count_tokens=True,
+        advance_seeds=True,
+    ):
+        model = self.config.model
         sampling = prepared.prepared_sampling
         if sampling is None:
             return model.gather_and_untilize_logits(logits), None
@@ -836,25 +1357,28 @@ class DecodeRuntime:
                 k=None if kpt is None else kpt[0],
                 p=None if kpt is None else kpt[1],
                 temp=None if kpt is None else kpt[2],
-                positions=prepared.start_pos,
+                positions=None if prepared.reload_inputs is False else prepared.start_pos,
                 tt_out_tok=None,
                 count_tokens=count_tokens,
                 advance_seeds=advance_seeds,
+                **({"apply_grammar": True} if prepared.grammar else {}),
             )
         else:
-            output = self._sample_device(logits, kpt, sampling)
+            output = self._sample_device(logits, kpt, sampling, apply_grammar=prepared.grammar)
         if device_feedback:
             sampled_tokens = ttnn.reshape(output[0], inputs.tokens.shape)
             ttnn.copy(input_a=sampled_tokens, input_b=inputs.tokens)
             model.increment_positions(inputs.positions, inputs.rotary_indices)
         return output
 
-    def _sample_device(self, logits, kpt, sampling: PreparedSamplingParams):
+    def _sample_device(self, logits, kpt, sampling: PreparedSamplingParams, *, apply_grammar: bool = False):
+        grammar = {"apply_grammar": True} if apply_grammar else {}
         if kpt is None:
             return self.config.model.sampling.decode_forward(
                 logits,
                 tt_out_tok=None,
                 enable_log_probs=sampling.enable_log_probs,
+                **grammar,
             )
         return self.config.model.sampling.decode_forward(
             logits,
@@ -863,6 +1387,7 @@ class DecodeRuntime:
             temp=kpt[2],
             tt_out_tok=None,
             enable_log_probs=sampling.enable_log_probs,
+            **grammar,
         )
 
     def _seed_device_handle(self):
@@ -880,6 +1405,9 @@ class DecodeRuntime:
             raise RuntimeError("decode trace seed buffer handle changed after capture")
 
     def _refresh_sampling_seeds(self, prepared: PreparedDecode) -> None:
+        if prepared.reload_inputs is not None:
+            self._refresh_sampling_v1(prepared)
+            return
         if self._sampling_state_controller is not None:
             sampling = prepared.prepared_sampling
             if sampling is None:
@@ -919,6 +1447,91 @@ class DecodeRuntime:
         if prepared.sampling_path == "topk":
             manager.refresh(state, active_slots, positions=prepared.start_pos)
         else:
+            manager.restore_defaults(state)
+
+    def _validate_sampling_v1(self, prepared: PreparedDecode) -> None:
+        """Validate command effects without changing request-owned state."""
+
+        sampling = prepared.prepared_sampling
+        manager = self._seed_manager
+        state = self._seed_state
+        controller = self._sampling_state_controller
+        if sampling is not None:
+            if self._resident_sampling is None and not prepared.reload_sampling_params:
+                raise RuntimeError("initial device sampling requires reload_sampling_params=True")
+            if manager is None or state is None:
+                raise TypeError("version-1 device sampling requires a mutable Sampling1D seed buffer")
+            if controller is None and sampling.penalties_enabled:
+                raise ValueError("device penalties require a native sampling state controller; use host sampling")
+            active = tuple(slot for slot, enabled in enumerate(sampling.active_mask) if enabled)
+            projected_active = tuple(state.active)
+            if prepared.slot_remap is not None:
+                sources = tuple(int(slot) for slot in prepared.slot_remap)
+                moved_sources = {source for target, source in enumerate(sources) if target != source}
+                moved_targets = {target for target, source in enumerate(sources) if target != source}
+                cleared = moved_sources - moved_targets
+                projected_active = tuple(
+                    state.active[source] and target not in cleared for target, source in enumerate(sources)
+                )
+            if (
+                not prepared.reset_sampling_state
+                and tuple(slot for slot, enabled in enumerate(projected_active) if enabled) != active
+            ):
+                raise RuntimeError("sampling membership changed without reset_sampling_state=True")
+            if controller is not None:
+                controller._require_idle(self._sampling_state)
+                controller._validate_prepared(sampling)
+                if prepared.reset_sampling_state:
+                    controller._validate_prepared_history(sampling)
+                elif self._sampling_state.static_identity is None or not self._sampling_state.penalty_history_valid:
+                    raise RuntimeError("sampling state requires reset_sampling_state=True")
+                elif not prepared.reload_sampling_params and (
+                    controller.static_identity(sampling) != self._sampling_state.static_identity
+                ):
+                    raise RuntimeError("sampling parameters changed without reload_sampling_params=True")
+                elif prepared.reload_sampling_params:
+                    controller.validate_decode_history(self._sampling_state, sampling, slot_remap=prepared.slot_remap)
+
+    def _refresh_sampling_v1(self, prepared: PreparedDecode) -> None:
+        """Apply independent reload commands before advancing one sample."""
+
+        self._validate_sampling_v1(prepared)
+        sampling = prepared.prepared_sampling
+        manager = self._seed_manager
+        state = self._seed_state
+        controller = self._sampling_state_controller
+        if prepared.slot_remap is not None:
+            if controller is not None:
+                controller.remap_slots(self._sampling_state, prepared.slot_remap)
+            elif manager is not None and state is not None:
+                manager.apply_slot_remap(state, prepared.slot_remap)
+            if self._resident_sampling is not None:
+                self._resident_sampling = _remap_sampling_params(self._resident_sampling, prepared.slot_remap)
+        if sampling is None:
+            # A host-sampling step must still move dormant request state.
+            return
+        sampling = dataclasses.replace(sampling, slot_remap=None)
+        active = tuple(slot for slot, enabled in enumerate(sampling.active_mask) if enabled)
+        assert manager is not None and state is not None
+        if prepared.reset_sampling_state:
+            if controller is not None:
+                controller.reset_decode_state(
+                    self._sampling_state, sampling, reload_params=prepared.reload_sampling_params
+                )
+            else:
+                manager.reset_decode(state, sampling.seeds, active)
+        else:
+            if tuple(slot for slot, enabled in enumerate(state.active) if enabled) != active:
+                raise RuntimeError("sampling membership changed without reset_sampling_state=True")
+            if prepared.reload_sampling_params:
+                manager.reload_request_seeds(state, sampling.seeds, active)
+            if controller is not None:
+                controller.configure_decode(
+                    self._sampling_state, sampling, reload_params=prepared.reload_sampling_params
+                )
+        if sampling.sampling_path == "topk":
+            manager.refresh(state, active, positions=prepared.start_pos if prepared.reload_inputs else None)
+        elif prepared.reload_sampling_params or prepared.reset_sampling_state:
             manager.restore_defaults(state)
 
     def _reset_compile_only_sampling_state(self) -> None:
@@ -990,6 +1603,8 @@ class DecodeRuntime:
             raise TypeError("prepared must be a PreparedDecode")
 
     def _ensure_usable(self):
+        if self._submission_failed:
+            raise RuntimeError("Decode submission failed; clean up and recreate this runtime before further execution")
         if self._transient_orphans:
             raise RuntimeError("DecodeRuntime has unreleased transient resources; clean up this runtime")
 
@@ -1007,7 +1622,8 @@ class DecodeRuntime:
         if failures:
             raise_cleanup_failures(failures)
         lease.released = True
-        self._external_by_raw_id.pop(id(lease.raw_value), None)
+        if self._external_by_raw_id.get(id(lease.raw_value)) is lease:
+            self._external_by_raw_id.pop(id(lease.raw_value), None)
         if lease.host_value is not None:
             self._external_by_host_id.pop(id(lease.host_value), None)
 
@@ -1017,6 +1633,60 @@ class DecodeRuntime:
         if failures:
             self._transient_orphans.append(orphan)
         return failures
+
+
+def _validate_reload_commands(
+    reload_inputs, reload_page_table, reload_sampling_params, reset_sampling_state, reset_batch
+):
+    if reload_inputs is not None and not isinstance(reload_inputs, bool):
+        raise TypeError("reload_inputs must be bool or None")
+    for name, value in (
+        ("reload_page_table", reload_page_table),
+        ("reload_sampling_params", reload_sampling_params),
+        ("reset_sampling_state", reset_sampling_state),
+    ):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be bool")
+    if reload_inputs is None:
+        if reload_page_table or reload_sampling_params or reset_sampling_state:
+            raise ValueError("reload commands require an explicit reload_inputs value")
+        return
+    if reset_batch:
+        raise ValueError("reset_batch cannot be combined with version-1 reload commands")
+    if reload_inputs and reload_page_table:
+        raise ValueError("reload_inputs and reload_page_table are mutually exclusive")
+    if reset_sampling_state and not reload_inputs:
+        raise ValueError("reset_sampling_state requires reload_inputs=True")
+
+
+def _remap_sampling_params(sampling: PreparedSamplingParams, remap) -> PreparedSamplingParams | None:
+    sources = tuple(int(slot) for slot in remap)
+    moved_sources = {source for target, source in enumerate(sources) if target != source}
+    moved_targets = {target for target, source in enumerate(sources) if target != source}
+    cleared = moved_sources - moved_targets
+    updates = {}
+    for name in (
+        "top_k",
+        "top_p",
+        "temperature",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "seeds",
+        "enable_log_probs",
+        "num_logprobs",
+        "logprob_modes",
+        "greedy_mask",
+        "row_paths",
+        "active_mask",
+    ):
+        values = getattr(sampling, name)
+        updates[name] = tuple(values[source] for source in sources)
+    updates["active_mask"] = tuple(active and slot not in cleared for slot, active in enumerate(updates["active_mask"]))
+    active_rows = sum(updates["active_mask"])
+    if not active_rows:
+        return None
+    return dataclasses.replace(sampling, **updates, active_rows=active_rows, slot_remap=None)
 
 
 def _persistent_values(value: Any) -> DecodePersistentInputs:
@@ -1092,6 +1762,12 @@ def _normalize_decode_slot_remap(
     else:
         raise TypeError("decode slot_remap must be a tensor or sequence")
     if length == int(sampling_batch_size):
+        sources = [int(source) for source in flat]
+        if any(source < 0 or source >= int(sampling_batch_size) for source in sources):
+            raise ValueError("decode slot_remap contains a source outside the sampler capacity")
+        moved_sources = [source for target, source in enumerate(sources) if target != source]
+        if len(set(moved_sources)) != len(moved_sources):
+            raise ValueError("slot remap cannot copy one seed stream into multiple destinations")
         return value
     if length != int(lane_capacity):
         raise ValueError(

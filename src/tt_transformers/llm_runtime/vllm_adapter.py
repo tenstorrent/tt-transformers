@@ -51,13 +51,17 @@ class _NormalizedDecodeRequiredKwargs(TypedDict):
     page_table: torch.Tensor
     kv_cache: Any  # ↓ Borrowed resources
     sampling_params: Any  # ↓ Sampling
-    reset_batch: bool  # ↓ State transition
+    reload_inputs: bool  # ↓ Decode update commands
+    reload_page_table: bool
+    reload_sampling_params: bool
+    reset_sampling_state: bool
 
 
 class NormalizedDecodeKwargs(_NormalizedDecodeRequiredKwargs, total=False):
     prompt_tokens: Any  # ↓ Request-owned sampling state
     output_tokens: Any
     slot_remap: Any
+    defer_device_sampling: bool  # ↓ Deferred device sampling (present only when True)
 
 
 @dataclass(frozen=True)
@@ -177,22 +181,59 @@ class VLLMAdapter:
         enable_trace: bool,  # ↓ Required policy
         kv_cache: Any = None,  # ↓ Borrowed resources
         sampling_params: Any = None,  # ↓ Sampling
-        reset_batch: bool = False,  # ↓ State transition
+        reload_inputs: bool = True,  # ↓ Decode update commands
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
+        defer_device_sampling: bool = False,  # ↓ Deferred device sampling
+        read_from_device: bool = False,
         compatibility_kwargs: Mapping[str, Any] | None = None,  # ↓ Compatibility
     ) -> tuple[NormalizedDecodeKwargs, bool]:
-        """Normalize one explicit decode request and return trace intent separately."""
+        """Normalize one explicit decode request and return trace intent separately.
+
+        A deferred decode (``defer_device_sampling=True``) runs the forward now and
+        samples later, so it takes no ``sampling_params`` and cannot read its
+        output during submission.
+        """
 
         self._validate_compatibility_kwargs(compatibility_kwargs, operation="decode")
         self._validate_trace_selection(enable_trace, operation="decode")
+        for name, value in (
+            ("reload_inputs", reload_inputs),
+            ("reload_page_table", reload_page_table),
+            ("reload_sampling_params", reload_sampling_params),
+            ("reset_sampling_state", reset_sampling_state),
+            ("defer_device_sampling", defer_device_sampling),
+        ):
+            if type(value) is not bool:
+                raise TypeError(f"{name} must be bool")
+        if reload_inputs and reload_page_table:
+            raise ValueError("reload_inputs and reload_page_table are mutually exclusive")
+        if reset_sampling_state and not reload_inputs:
+            raise ValueError("reset_sampling_state requires reload_inputs=True")
+        if defer_device_sampling and (sampling_params is not None or read_from_device):
+            raise ValueError("defer_device_sampling=True requires sampling_params=None and read_from_device=False")
+        device_sampled = sampling_params is not None or defer_device_sampling
+        if not reload_inputs and (not enable_trace or not device_sampled):
+            raise ValueError("reload_inputs=False requires traced device sampling")
         normalized: NormalizedDecodeKwargs = {
             "tokens": tokens,
             "start_pos": start_pos,
             "page_table": page_table,
             "kv_cache": kv_cache,
             "sampling_params": sampling_params,
-            "reset_batch": reset_batch,
+            "reload_inputs": reload_inputs,
+            "reload_page_table": reload_page_table,
+            "reload_sampling_params": reload_sampling_params,
+            "reset_sampling_state": reset_sampling_state,
         }
         _copy_supplied_sampling_state(normalized, compatibility_kwargs, self.config.request_state_fields)
+        # Slot state must move even when the device sampler is dormant, and
+        # even for models that do not accept prompt or output token histories.
+        if compatibility_kwargs is not None and compatibility_kwargs.get("slot_remap") is not None:
+            normalized["slot_remap"] = compatibility_kwargs["slot_remap"]
+        if defer_device_sampling:
+            normalized["defer_device_sampling"] = True
         _normalize_tensor(normalized, "tokens", torch.long)
         _normalize_tensor(normalized, "start_pos", torch.long)
         _normalize_tensor(normalized, "page_table", torch.int32)

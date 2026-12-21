@@ -10,6 +10,8 @@ from typing import Literal
 
 import ttnn
 
+from tt_transformers.llm_runtime.prefill.plan import _padded_prefill_length
+
 TraceMode = Literal["none", "decode_only", "all"]
 
 _PAGE_TABLE_WIDTH_ALIGNMENT = 8
@@ -45,6 +47,11 @@ class WarmupConfig:
     required. Forced-top-k prefill and greedy decode coverage are added when
     dynamic warmup enables device sampling. Additional top-k decode coverage is
     explicitly opt in.
+
+    ``prefill_batch_sizes`` is the batch ladder warmed at the 128 bucket under
+    dynamic batched prefill. It is not consulted when the prefill runtime has
+    fixed ``(bucket, F)`` waves: each bucket then warms batch 1, plus ``F`` where
+    one is fixed, because no other batch size can be planned.
     """
 
     prefill_seq_lens: tuple[int, ...] | None = None
@@ -136,7 +143,18 @@ class PageTableLayout:
                 f"page table ({raw_width} blocks of {block_size} tokens, padded to a multiple of "
                 f"{_PAGE_TABLE_WIDTH_ALIGNMENT}). Allocate at least {decode_width} blocks."
             )
-        padding_blocks = _ceil_div(max_prefill_chunk_size - 1, block_size)
+        # The prefill table pads the servable blocks by the most a chunk can run
+        # past them: max_prefill_chunk_size - 1 tokens for a cap-sized slice, or
+        # a bucket's padding for a whole bucket. From 1024 tokens up the chunk
+        # bound also covers that padding: a bucket above 1024 is less than twice
+        # the prompt that pads to it, and the 1024 bucket pads by at most 895
+        # tokens. A shorter bound does not, because a 129-token tail runs the
+        # whole 1024 bucket even when max_seq_len is 512, so pad by the bucket
+        # the bound pads to.
+        chunk_bound = (
+            max_prefill_chunk_size if max_prefill_chunk_size >= 1024 else _padded_prefill_length(max_prefill_chunk_size)
+        )
+        padding_blocks = _ceil_div(chunk_bound - 1, block_size)
         prefill_width = _round_up(raw_width + padding_blocks, _PAGE_TABLE_WIDTH_ALIGNMENT)
         return cls(
             block_size=block_size,

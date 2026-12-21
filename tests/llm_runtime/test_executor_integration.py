@@ -17,6 +17,7 @@ from tt_transformers.llm_runtime.config import PagedKVCacheConfig, PageTableLayo
 from tt_transformers.llm_runtime.decode import DecodeTraceSignature
 from tt_transformers.llm_runtime.execution import EagerExecutor
 from tt_transformers.llm_runtime.lane_group import LaneGroupExecutor
+from tt_transformers.llm_runtime.prefill.config import serving_prefill_policy
 from tt_transformers.llm_runtime.prefill.signatures import PrefillProgramSignature
 from tt_transformers.llm_runtime.program_compiler import ProgramKey
 from tt_transformers.llm_runtime.warmup import _build_plan
@@ -648,8 +649,10 @@ def test_large_qwen_builder_threads_exact_decode_sampling_coverage(
             allow_force_argmax=True,
             can_sample_on_device=device_sampling_enabled,
         )
-        assert [case.sampling_path for case in plan.decode] == (
-            ["logits", "argmax", "topk"] if device_sampling_enabled else ["logits"]
+        assert [(case.sampling_path, case.penalties) for case in plan.decode] == (
+            [("logits", False), ("argmax", False), ("topk", False), ("argmax", True), ("topk", True)]
+            if device_sampling_enabled
+            else [("logits", False)]
         )
     finally:
         generator.cleanup()
@@ -785,7 +788,14 @@ def test_model_owned_executor_has_exact_composition_and_owner_counts(binding, mo
         assert executor.traced_decode_execution is executor.traced_executor
 
 
-def _device_sampling_executor(binding, monkeypatch, *, runtime_disable: bool):
+def _device_sampling_executor(
+    binding,
+    monkeypatch,
+    *,
+    runtime_disable: bool,
+    sequential_prefill: bool = False,
+    fixed_prefill_batch_sizes: tuple[tuple[int, int], ...] = (),
+):
     class FakeSampling1D:
         config = SimpleNamespace(
             is_resolved=lambda: True,
@@ -797,54 +807,63 @@ def _device_sampling_executor(binding, monkeypatch, *, runtime_disable: bool):
         def decode_forward(self):
             raise AssertionError("construction-policy test must not execute sampling")
 
+    class FakeSamplingState1D:
+        def __init__(self, sampling, *, seed_manager_factory=None, history_width=None):
+            self.sampling = sampling
+            # Report the salting policy the executor asked its seed manager for.
+            self.seed_manager = SimpleNamespace(
+                salt_duplicate_seeds=getattr(seed_manager_factory, "keywords", {}).get("salt_duplicate_seeds", True)
+            )
+
+        def create_state(self):
+            return SimpleNamespace(seed_state=SimpleNamespace(capacity=32))
+
+        def admit(self, *args, **kwargs):
+            return None
+
+        def decode_forward(self, *args, **kwargs):
+            return None
+
+        def release(self, *args, **kwargs):
+            return None
+
     sampling_policy_module = _sampling_policy_module(binding)
     monkeypatch.setattr(sampling_policy_module, "Sampling1D", FakeSampling1D)
+    # The family executors build their controller through the shared helper;
+    # the direct-composition executors build it in their own module.
+    monkeypatch.setattr(sampling_policy_module, "SamplingState1D", FakeSamplingState1D, raising=False)
+    monkeypatch.setattr(shared_model_executor, "Sampling1D", FakeSampling1D)
+    monkeypatch.setattr(shared_model_executor, "SamplingState1D", FakeSamplingState1D)
     model = binding.make_model()
     model.sampling = FakeSampling1D()
-    if binding.executor_module in (llama33_70b_executor, qwen3_32b_executor):
-
-        class FakeSamplingState1D:
-            def __init__(self, sampling):
-                self.sampling = sampling
-                self.seed_manager = SimpleNamespace()
-
-            def create_state(self):
-                return SimpleNamespace(seed_state=SimpleNamespace(capacity=32))
-
-            def admit(self, *args, **kwargs):
-                return None
-
-            def decode_forward(self, *args, **kwargs):
-                return None
-
-            def release(self, *args, **kwargs):
-                return None
-
-        monkeypatch.setattr(sampling_policy_module, "SamplingState1D", FakeSamplingState1D)
     runtime_config = binding.make_runtime_config()
     runtime_config.disable_batched_prefill = runtime_disable
     config = replace(
         binding.make_executor_config("none"),
         device_sampling_enabled=True,
+        sequential_prefill=sequential_prefill,
+        fixed_prefill_batch_sizes=fixed_prefill_batch_sizes,
     )
     return binding.executor_class(model, runtime_config, config)
 
 
 @pytest.mark.host
 @pytest.mark.parametrize(
-    ("runtime_disable", "environment_disable", "expected_kinds"),
+    ("runtime_disable", "environment_disable", "sequential_prefill", "expected_kinds"),
     [
-        (False, False, ("batched",)),
-        (True, False, ("single", "single")),
-        (False, True, ("single", "single")),
+        (False, False, False, ("batched",)),
+        (True, False, False, ("single", "single")),
+        (False, True, False, ("single", "single")),
+        (False, False, True, ("single", "single")),
     ],
-    ids=("device-sampled-batched", "runtime-disabled", "environment-disabled"),
+    ids=("device-sampled-batched", "runtime-disabled", "environment-disabled", "sequential-prefill"),
 )
 def test_device_sampling_prefill_batch_policy_is_model_owned(
     binding,
     monkeypatch,
     runtime_disable,
     environment_disable,
+    sequential_prefill,
     expected_kinds,
 ):
     if environment_disable:
@@ -855,6 +874,7 @@ def test_device_sampling_prefill_batch_policy_is_model_owned(
         binding,
         monkeypatch,
         runtime_disable=runtime_disable,
+        sequential_prefill=sequential_prefill,
     )
 
     prepared = executor.prefill_runtime.prepare(
@@ -873,7 +893,50 @@ def test_device_sampling_prefill_batch_policy_is_model_owned(
 
 
 @pytest.mark.host
-def test_llama32_1b_warms_every_q128_topk_tile_start_once_per_execution_mode():
+@pytest.mark.parametrize(
+    ("rows", "runtime_disable", "expected"),
+    [
+        (1, False, (("batched", 2),)),
+        (2, False, (("batched", 2),)),
+        (3, False, (("batched", 2), ("batched", 2))),
+        (2, True, (("single", 1), ("single", 1))),
+    ],
+    ids=("lone-row", "full-wave", "two-waves", "runtime-disabled"),
+)
+def test_fixed_prefill_reaches_the_prefill_runtime(binding, monkeypatch, rows, runtime_disable, expected):
+    monkeypatch.delenv("DISABLE_BATCHED_PREFILL", raising=False)
+    fixed = ((128, 2),)
+    executor = _device_sampling_executor(
+        binding,
+        monkeypatch,
+        runtime_disable=runtime_disable,
+        fixed_prefill_batch_sizes=fixed,
+    )
+
+    assert executor.prefill_runtime.config.fixed_prefill_batch_sizes == fixed
+    assert executor.warmup.config.fixed_prefill_batch_sizes == fixed
+    prepared = executor.prefill_runtime.prepare(
+        tokens=torch.ones((rows, 128), dtype=torch.long),
+        page_table=torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4),
+        prompt_lens=torch.full((rows,), 128, dtype=torch.long),
+        empty_slots=list(range(rows)),
+    )
+
+    if binding.executor_module is qwen3_32b_executor:
+        # This family disables batched prefill under device sampling, which wins over fixed waves.
+        expected = (("single", 1),) * rows
+    assert tuple((item.request.kind, item.request.padded_batch_size) for item in prepared) == expected
+
+
+@pytest.mark.host
+def test_sequential_and_fixed_prefill_are_exclusive(binding, expect_error):
+    with expect_error(ValueError, "exclusive prefill policies"):
+        replace(binding.make_executor_config("none"), sequential_prefill=True, fixed_prefill_batch_sizes=((128, 2),))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("logprobs_variants", (False, True))
+def test_llama32_1b_warms_every_q128_topk_tile_start_once_per_execution_mode(logprobs_variants):
     executor = object.__new__(llama32_executor.Llama32_1BExecutor)
     executor._q128_topk_tile_ends_warmed = set()
     executor.eager_executor = object()
@@ -885,6 +948,8 @@ def test_llama32_1b_warms_every_q128_topk_tile_start_once_per_execution_mode():
             prefill_sequence_lengths=(128,),
             prefill_trace_sequence_lengths=(128,),
             prime_q128_tile_ends=False,
+            penalty_variants=True,
+            logprobs_variants=logprobs_variants,
         )
     )
     executor.compile_prefill = MagicMock()
@@ -897,13 +962,18 @@ def test_llama32_1b_warms_every_q128_topk_tile_start_once_per_execution_mode():
             enable_trace=enable_trace,
         )
 
-    assert executor.compile_prefill.call_count == 6
+    # Plain and penalised top-k at three tile starts per mode, and their
+    # logprobs twins where logprobs run on device.
+    per_mode = 12 if logprobs_variants else 6
+    assert executor.compile_prefill.call_count == 2 * per_mode
     calls = executor.compile_prefill.call_args_list
-    assert [call.kwargs["tokens"].shape[1] for call in calls] == [32, 64, 96, 32, 64, 96]
-    assert [call.kwargs["page_table"].shape[1] for call in calls] == [1, 2, 3, 1, 2, 3]
+    assert [call.kwargs["tokens"].shape[1] for call in calls] == [32, 64, 96] * (2 * per_mode // 3)
+    assert [call.kwargs["page_table"].shape[1] for call in calls] == [1, 2, 3] * (2 * per_mode // 3)
     assert all(call.kwargs["kv_cache"] is kv_cache for call in calls)
-    assert all(call.kwargs["execution"] is executor.eager_executor for call in calls[:3])
-    assert all(call.kwargs["execution"] is executor.traced_executor for call in calls[3:])
+    assert all(call.kwargs["execution"] is executor.eager_executor for call in calls[:per_mode])
+    assert all(call.kwargs["execution"] is executor.traced_executor for call in calls[per_mode:])
+    logprobs_calls = [bool(call.kwargs["sampling_params"].enable_log_probs) for call in calls[:per_mode]]
+    assert logprobs_calls == [False] * 6 + [True] * (per_mode - 6)
     assert executor._q128_topk_tile_ends_warmed == {False, True}
 
 
@@ -923,6 +993,8 @@ def test_q128_tile_warmup_primes_eagerly_when_q128_has_no_trace_family():
             prefill_sequence_lengths=(128, 1024, 2048),
             prefill_trace_sequence_lengths=(),
             prime_q128_tile_ends=False,
+            penalty_variants=True,
+            logprobs_variants=False,
         )
     )
     executor.compile_prefill = MagicMock()
@@ -930,7 +1002,7 @@ def test_q128_tile_warmup_primes_eagerly_when_q128_has_no_trace_family():
     executor._warmup_q128_topk_tile_ends(kv_cache=object(), can_sample_on_device=True, enable_trace=True)
 
     calls = executor.compile_prefill.call_args_list
-    assert len(calls) == 3
+    assert len(calls) == 6
     assert all(call.kwargs["execution"] is executor.eager_executor for call in calls)
 
 
@@ -938,8 +1010,8 @@ def test_q128_tile_warmup_primes_eagerly_when_q128_has_no_trace_family():
 @pytest.mark.parametrize(
     ("enable_trace", "expected_order"),
     [
-        (False, ("default", 96, 0, 32, 64)),
-        (True, (0, 32, 64, "default", 96)),
+        (False, ("default", 96, 96, 0, 32, 64, 0, 32, 64)),
+        (True, (0, 32, 64, 0, 32, 64, "default", 96, 96)),
     ],
     ids=("eager", "traced"),
 )
@@ -955,6 +1027,8 @@ def test_qwen3_lane4_warms_every_runtime_q128_topk_signature_before_activation(e
                 prefill_sequence_lengths=(128, 1024),
                 prefill_trace_sequence_lengths=(128, 1024),
                 prime_q128_tile_ends=False,
+                penalty_variants=True,
+                logprobs_variants=False,
             )
         ),
     )
@@ -962,7 +1036,7 @@ def test_qwen3_lane4_warms_every_runtime_q128_topk_signature_before_activation(e
     order = []
     activation = []
 
-    def record_signature(prompt_length):
+    def record_signature(prompt_length, penalties_enabled):
         assert not activation
         order.append(((prompt_length - 1) // 32) * 32)
         compiled.append(
@@ -973,7 +1047,7 @@ def test_qwen3_lane4_warms_every_runtime_q128_topk_signature_before_activation(e
                 page_table_width=64,
                 chunk_page_table_width=None,
                 sampling_path="topk",
-                penalties_enabled=False,
+                penalties_enabled=penalties_enabled,
                 logprobs_enabled=False,
                 last_token_tile_start=((prompt_length - 1) // 32) * 32,
             )
@@ -983,8 +1057,9 @@ def test_qwen3_lane4_warms_every_runtime_q128_topk_signature_before_activation(e
         expected_execution = executor.traced_executor if enable_trace else executor.eager_executor
         assert kwargs["execution"] is expected_execution
         assert kwargs["kv_cache"] == "cache"
-        assert kwargs["sampling_params"].top_k.tolist() == [32]
-        record_signature(int(kwargs["prompt_lens"][0]))
+        sampling = kwargs["sampling_params"]
+        assert sampling.top_k.tolist() == [32]
+        record_signature(int(kwargs["prompt_lens"][0]), bool(torch.as_tensor(sampling.presence_penalty).any()))
 
     executor.compile_prefill = compile_prefill
 
@@ -996,8 +1071,10 @@ def test_qwen3_lane4_warms_every_runtime_q128_topk_signature_before_activation(e
             return
         default_warmed = True
         order.append("default")
-        # The coordinator's ordinary Q128 top-k case covers the final tile.
-        record_signature(128)
+        # The coordinator's ordinary Q128 top-k cases, plain and penalised,
+        # cover the final tile.
+        record_signature(128, False)
+        record_signature(128, True)
 
     for _ in range(2):
         qwen3_32b_executor._warmup_q128_around_prefill(
@@ -1012,7 +1089,11 @@ def test_qwen3_lane4_warms_every_runtime_q128_topk_signature_before_activation(e
     assert tuple(order) == expected_order
     assert {signature.last_token_tile_start for signature in compiled} == {0, 32, 64, 96}
     compiled_keys = {ProgramKey.from_signature(signature) for signature in compiled}
-    runtime_signatures = {replace(compiled[0], last_token_tile_start=tile_start) for tile_start in (0, 32, 64, 96)}
+    runtime_signatures = {
+        replace(compiled[0], last_token_tile_start=tile_start, penalties_enabled=penalties)
+        for tile_start in (0, 32, 64, 96)
+        for penalties in (False, True)
+    }
     assert {ProgramKey.from_signature(signature) for signature in runtime_signatures} == compiled_keys
     assert executor._q128_topk_tile_ends_warmed == {enable_trace}
 
@@ -1109,6 +1190,10 @@ def test_qwen3_generator_sampling_policy_controls_decode_topk_warmup(monkeypatch
                 "output_tokens",
                 "slot_remap",
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
                 "execution",
             ],
         ),
@@ -1137,8 +1222,13 @@ def test_qwen3_generator_sampling_policy_controls_decode_topk_warmup(monkeypatch
                 "output_tokens",
                 "slot_remap",
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
                 "read_from_device",
                 "execution",
+                "defer_device_sampling",
             ],
         ),
         ("read_decode_output", ["self", "tt_out"], ["async_read"]),
@@ -1149,13 +1239,18 @@ def test_qwen3_generator_sampling_policy_controls_decode_topk_warmup(monkeypatch
         (
             "warmup_model_decode",
             ["self"],
-            ["kv_cache", "max_batch_size", "num_blocks", "can_sample_on_device", "enable_trace"],
+            [
+                "kv_cache",
+                "max_batch_size",
+                "num_blocks",
+                "can_sample_on_device",
+                "enable_trace",
+                "can_sample_device_grammar",
+            ],
         ),
     ],
 )
 def test_executor_call_contract(binding, method, positional, keyword_only):
-    if binding.executor_module not in (llama33_70b_executor, qwen3_32b_executor):
-        keyword_only = [name for name in keyword_only if name not in {"prompt_tokens", "output_tokens", "slot_remap"}]
     signature = inspect.signature(getattr(binding.executor_class, method))
     parameters = signature.parameters
     required = {
@@ -1176,7 +1271,17 @@ def test_executor_call_contract(binding, method, positional, keyword_only):
             "enable_trace",
         },
     }[method]
-    non_none_defaults = {"reset_batch": False, "read_from_device": True, "async_read": False, "is_tokens": False}
+    non_none_defaults = {
+        "reset_batch": False,
+        "reload_page_table": False,
+        "reload_sampling_params": False,
+        "reset_sampling_state": False,
+        "read_from_device": True,
+        "async_read": False,
+        "is_tokens": False,
+        "defer_device_sampling": False,
+        "can_sample_device_grammar": False,
+    }
 
     assert list(parameters) == positional + keyword_only
     assert all(parameters[name].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for name in positional)
@@ -1391,6 +1496,7 @@ def test_executor_validates_borrowed_cache_then_omits_it_from_execution(binding)
         if "prompt_tokens" in inspect.signature(binding.executor_class.compile_prefill).parameters
         else ()
     )
+    decode_request_state_names = request_state_names or ("slot_remap",)
     for target, expected_names in (
         (
             execution.compile_prefill,
@@ -1406,7 +1512,18 @@ def test_executor_validates_borrowed_cache_then_omits_it_from_execution(binding)
         ),
         (
             execution.compile_decode,
-            ("tokens", "start_pos", "page_table", "sampling_params", *request_state_names, "reset_batch"),
+            (
+                "tokens",
+                "start_pos",
+                "page_table",
+                "sampling_params",
+                *decode_request_state_names,
+                "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
+            ),
         ),
         (
             execution.prefill_forward,
@@ -1427,8 +1544,12 @@ def test_executor_validates_borrowed_cache_then_omits_it_from_execution(binding)
                 "start_pos",
                 "page_table",
                 "sampling_params",
-                *request_state_names,
+                *decode_request_state_names,
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
                 "read_from_device",
             ),
         ),
@@ -1759,6 +1880,15 @@ def test_generator_constructs_data_parallel_lane_group(binding, monkeypatch):
         assert [lane.mesh_device for lane in generator.target.lanes] == submeshes
         assert len({id(lane) for lane in generator.target.lanes}) == 2
         assert all(isinstance(config, binding.executor_config_class) for _, config in executor_calls)
+        expected_policy = serving_prefill_policy(
+            getattr(binding.generator_module, "_FIXED_PREFILL_BATCH_AT_128", None), 2
+        )
+        assert all(
+            (config.sequential_prefill, config.fixed_prefill_batch_sizes) == expected_policy
+            for _, config in executor_calls
+        )
+        # vLLM requests are independent: equal explicit seeds must not be salted apart.
+        assert not any(config.salt_duplicate_seeds for _, config in executor_calls)
         assert all(llm.model.config.max_batch_size == 2 for llm, _ in executor_calls)
         assert generator._adapter.config.trace.mode == "all"
         assert generator._adapter.config.expected_num_layers == 1
@@ -1797,12 +1927,8 @@ def test_executor_cleanup_is_ordered_retryable_and_idempotent(binding, expect_er
     executor.program_compiler = _Owner("program")
     executor.config = SimpleNamespace(device_sampling_enabled=True)
     executor.model = SimpleNamespace(sampling=_Owner("sampling"))
-    if binding.executor_module in (llama33_70b_executor, qwen3_32b_executor):
-        executor.sampling_state_controller = _Owner("sampling-state")
-        executor.sampling_state = object()
-    else:
-        executor.sampling_state_controller = None
-        executor.sampling_state = None
+    executor.sampling_state_controller = _Owner("sampling-state")
+    executor.sampling_state = object()
     executor.kv_cache_manager = _Owner("kv")
 
     with expect_error(RuntimeError, "reader") as raised:
@@ -1815,10 +1941,10 @@ def test_executor_cleanup_is_ordered_retryable_and_idempotent(binding, expect_er
         "decode-external",
         "trace",
         "program",
+        "sampling-state",
+        "sampling",
+        "kv",
     ]
-    if binding.executor_module in (llama33_70b_executor, qwen3_32b_executor):
-        expected_order.append("sampling-state")
-    expected_order.extend(["sampling", "kv"])
     assert calls == expected_order
     assert tuple(error.args[0] for error in raised.value.cleanup_failures) == ("trace",)
     assert executor.terminal
@@ -1878,3 +2004,29 @@ def test_llama33_generator_emits_serving_ready_and_idempotent_shutdown_summaries
     generator.cleanup()
 
     assert phases == ["serving_ready", "shutdown"]
+
+
+@pytest.mark.host
+def test_every_executor_forwards_host_decode_remap_and_v1_commands(binding):
+    execution = create_autospec(EagerExecutor, instance=True)
+    executor = object.__new__(binding.executor_class)
+    executor._decode_execution = execution
+    executor._ensure_active = lambda: None
+    executor._validate_bound_cache = lambda cache: None
+    executor._ensure_sampling_for = lambda params: None
+    remap = [1, 0]
+    commands = dict(
+        reload_inputs=True, reload_page_table=False, reload_sampling_params=False, reset_sampling_state=False
+    )
+    executor.decode_forward(
+        torch.tensor([1, 2]),
+        torch.tensor([4, 5]),
+        torch.tensor([[0], [1]]),
+        sampling_params=None,
+        slot_remap=remap,
+        **commands,
+    )
+    actual = execution.decode_forward.call_args.kwargs
+    assert actual["slot_remap"] is remap
+    assert actual["sampling_params"] is None
+    assert {key: actual[key] for key in commands} == commands

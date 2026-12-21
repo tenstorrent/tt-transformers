@@ -5,6 +5,7 @@
 Unit tests for LazyWeight module.
 """
 
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ import ttnn
 from tt_transformers.modules.lazy_weight import (
     LazyWeight,
     _auto_pad_for_sharded_tiles,
+    _dump_cache_file_atomically,
     _from_torch_and_dump,
     resolve_lazy_weight,
 )
@@ -531,6 +533,21 @@ class TestPaddedShape:
         assert result == (1, 32, 256)
 
     @pytest.mark.host
+    def test_padded_shape_does_not_pad_untiled_shard_dims(self, mock_memory_config):
+        """Sharding 64 experts (dim 1) over 4 devices gives 16 per device: only the tiled dims pad to 32."""
+        device = MagicMock(spec=ttnn.MeshDevice)
+        device.get_num_devices.return_value = 4
+        config = ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(1)], mesh_shape_override=ttnn.MeshShape([4]))
+        lw = LazyWeight(
+            source=torch.randn(1, 64, 64, 96),
+            device=device,
+            memory_config=mock_memory_config,
+            mesh_mapper_config=config,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        assert lw.padded_shape == (1, 64, 64, 96)
+
+    @pytest.mark.host
     def test_padded_shape_raises_valueerror_when_device_none_but_resolved(
         self, mock_tensor, mock_memory_config, mock_mesh_mapper_config
     ):
@@ -1038,3 +1055,95 @@ class TestLazyWeightIntegration:
 if __name__ == "__main__":
     # Run unit tests that don't require device
     pytest.main([__file__, "-v", "-k", "not Integration"])
+
+
+@pytest.mark.host
+def test_cache_file_appears_only_once_complete(tmp_path):
+    """A concurrent reader must never see a partly written cache file."""
+    cache_file = tmp_path / "sub" / "weight.tensorbin"
+    seen_during_write = []
+
+    def dump(path, tensor):
+        seen_during_write.append(cache_file.exists())
+        Path(path).write_bytes(b"complete")
+
+    with patch.object(ttnn._ttnn.tensor, "dump_tensor_flatbuffer", side_effect=dump):
+        _dump_cache_file_atomically(cache_file, object())
+
+    assert seen_during_write == [False]
+    assert cache_file.read_bytes() == b"complete"
+    assert [p.name for p in cache_file.parent.iterdir()] == ["weight.tensorbin"]
+
+
+@pytest.mark.host
+def test_failed_cache_write_leaves_no_file(tmp_path):
+    cache_file = tmp_path / "weight.tensorbin"
+
+    def dump(path, tensor):
+        Path(path).write_bytes(b"partial")
+        raise RuntimeError("disk full")
+
+    with patch.object(ttnn._ttnn.tensor, "dump_tensor_flatbuffer", side_effect=dump):
+        with pytest.raises(RuntimeError, match="disk full"):
+            _dump_cache_file_atomically(cache_file, object())
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def _temporary_cache_names(cache_file, hostnames, pid=None):
+    """The temporary names _dump_cache_file_atomically writes to, one per hostname."""
+    written = []
+
+    def dump(path, tensor):
+        written.append(Path(path).name)
+        Path(path).write_bytes(b"complete")
+
+    for hostname in hostnames:
+        with (
+            patch("tt_transformers.modules.lazy_weight.socket.gethostname", return_value=hostname),
+            patch("tt_transformers.modules.lazy_weight.os.getpid", return_value=pid or os.getpid()),
+            patch.object(ttnn._ttnn.tensor, "dump_tensor_flatbuffer", side_effect=dump),
+        ):
+            _dump_cache_file_atomically(cache_file, object())
+    return written
+
+
+@pytest.mark.host
+def test_cache_write_temporary_name_is_unique_per_host_and_process(tmp_path):
+    """Process ids repeat across hosts that share a cache directory, so the
+    temporary name must depend on the hostname too."""
+    cache_file = tmp_path / "weight.tensorbin"
+
+    host_a, host_b = _temporary_cache_names(cache_file, ["host-a", "host-b"])
+
+    assert host_a != host_b
+    for name in (host_a, host_b):
+        assert name.startswith("weight.tensorbin.")
+        assert name.endswith(f".{os.getpid()}.tmp")
+    assert cache_file.read_bytes() == b"complete"
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("hostname", ["host-a", "h" * 64, "h" * 253], ids=["short", "64-byte", "253-byte"])
+def test_cache_write_temporary_name_stays_within_a_fixed_length_of_the_cache_name(tmp_path, hostname):
+    """ttnn may add its own suffix while it writes, so the temporary name has to
+    leave room under the 255-byte filename limit whatever the hostname: at most
+    21 bytes beyond the cache file's name, at Linux's largest possible pid."""
+    cache_file = tmp_path / ("w" * 200 + ".tensorbin")
+
+    (temporary,) = _temporary_cache_names(cache_file, [hostname], pid=4194304)
+
+    assert len(temporary.encode()) - len(cache_file.name.encode()) <= 21
+    assert cache_file.read_bytes() == b"complete"
+    assert [p.name for p in tmp_path.iterdir()] == [cache_file.name]
+
+
+@pytest.mark.host
+def test_cache_write_that_leaves_no_temporary_file_fails_loudly(tmp_path):
+    cache_file = tmp_path / "weight.tensorbin"
+
+    with patch.object(ttnn._ttnn.tensor, "dump_tensor_flatbuffer", return_value=None):
+        with pytest.raises(FileNotFoundError, match="left no temporary file"):
+            _dump_cache_file_atomically(cache_file, object())
+
+    assert list(tmp_path.iterdir()) == []

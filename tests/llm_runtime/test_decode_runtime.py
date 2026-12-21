@@ -16,6 +16,7 @@ import tt_transformers.llm_runtime.decode as decode_module
 import tt_transformers.llm_runtime.trace_compiler as trace_compiler_module
 from tt_transformers.llm_runtime.config import PageTableLayout
 from tt_transformers.llm_runtime.decode import (
+    DecodeBodySignature,
     DecodeDeviceInputs,
     DecodePersistentInputs,
     DecodeProgramSignature,
@@ -91,7 +92,7 @@ class FakeLazySeedBuffer:
         return self._value
 
 
-def make_runtime(*, sampling=True, force_greedy_top_k=False, seed_buffer=None):
+def make_runtime(*, sampling=True, force_greedy_top_k=False, seed_buffer=None, salt_duplicate_seeds=True):
     mesh = FakeMesh()
     model = FakeModel(seed_buffer)
     config = DecodeRuntimeConfig.resolve(
@@ -101,6 +102,7 @@ def make_runtime(*, sampling=True, force_greedy_top_k=False, seed_buffer=None):
         page_table_layout=page_table_layout(),
         device_sampling_enabled=sampling,
         force_greedy_top_k=force_greedy_top_k,
+        salt_duplicate_seeds=salt_duplicate_seeds,
     )
     return DecodeRuntime(config)
 
@@ -520,13 +522,11 @@ def test_runtime_trace_captures_stable_seed_handle_and_refreshes_before_replay(m
     runtime = make_runtime(seed_buffer=seed_buffer)
     prepared = prepare(runtime, positions=(12, -1), sampling_params=seeded_sampling(88), reset=True)
     monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda prepared: object())
-    monkeypatch.setattr(
-        runtime,
-        "_stage_inputs_and_kpt",
-        lambda host, prepared: (DecodeDeviceInputs(None, None, None, None), None),
-    )
+    monkeypatch.setattr(runtime, "_stage_inputs", lambda host: DecodeDeviceInputs(None, None, None, None))
+    monkeypatch.setattr(runtime, "_make_device_kpt", lambda prepared: None)
 
-    persistent = runtime.capture_plan(prepared).prepare_inputs()
+    plan = runtime.capture_plan(prepared)
+    persistent = plan.prepare_inputs(plan.body.prepare_inputs())
     assert persistent.seed_buffer is seed_buffer.get_device_buffer()
     sampling = prepared.prepared_sampling
     assert sampling is not None
@@ -666,6 +666,12 @@ def test_runtime_inactive_peer_is_cleaned_up_without_readmitting_survivor():
                 ("output_tokens", inspect.Parameter.KEYWORD_ONLY, None),
                 ("slot_remap", inspect.Parameter.KEYWORD_ONLY, None),
                 ("reset_batch", inspect.Parameter.KEYWORD_ONLY, False),
+                ("reload_inputs", inspect.Parameter.KEYWORD_ONLY, None),
+                ("reload_page_table", inspect.Parameter.KEYWORD_ONLY, False),
+                ("reload_sampling_params", inspect.Parameter.KEYWORD_ONLY, False),
+                ("reset_sampling_state", inspect.Parameter.KEYWORD_ONLY, False),
+                ("grammar", inspect.Parameter.KEYWORD_ONLY, False),
+                ("deferred_forward", inspect.Parameter.KEYWORD_ONLY, False),
             ),
         ),
         (
@@ -1142,40 +1148,107 @@ def test_submission_state_tracks_last_table_despite_stale_prepare_change_hint():
 
 
 @pytest.mark.host
-def test_capture_plan_describes_full_step_refresh_and_typed_persistent_inputs(monkeypatch):
+def test_capture_plan_splits_the_step_into_a_shared_body_and_a_sampling_tail(monkeypatch):
+    """The body runs the model into logits; the tail samples them and feeds back
+    into the body's inputs, which the body owns and the tail only borrows."""
+
     runtime = make_runtime()
     prepared = prepare(runtime, sampling_params=greedy_sampling())
     device = DecodeDeviceInputs("tokens", "positions", "rotary", "page_table")
+    calls = []
     monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda request: "host")
-    monkeypatch.setattr(runtime, "_stage_inputs_and_kpt", lambda host, request: (device, "kpt"))
+    monkeypatch.setattr(runtime, "_stage_inputs", lambda host: device)
+    monkeypatch.setattr(runtime, "_make_device_kpt", lambda request: "kpt")
+    monkeypatch.setattr(runtime, "_run_model", lambda inputs: calls.append(("model", inputs)) or "logits")
 
-    def run_body(
-        inputs,
-        prepared,
-        kpt,
-        *,
-        device_feedback,
-        count_tokens=True,
-        advance_seeds=True,
-    ):
+    def run_tail(logits, inputs, prepared, kpt, *, device_feedback, count_tokens=True, advance_seeds=True):
+        calls.append(("tail", logits, inputs, kpt, device_feedback, count_tokens, advance_seeds))
         return "captured"
 
-    monkeypatch.setattr(runtime, "_run_body", run_body)
+    monkeypatch.setattr(runtime, "_run_tail", run_tail)
 
     plan = runtime.capture_plan(prepared)
-    persistent = plan.prepare_inputs()
+    body = plan.body.prepare_inputs()
+    persistent = plan.prepare_inputs(body)
 
+    program = runtime.program_signature(prepared)
+    assert plan.body.signature == DecodeBodySignature(program.batch_size, program.page_table_width)
+    assert plan.body.signature == runtime.body_signature(prepare(runtime, sampling_params=stochastic_sampling(seed=5)))
+    assert body.device_inputs is device
+    assert body.owned_tensor_values() == (device.values(), None)
     assert persistent.device_inputs is device
     assert persistent.kpt == "kpt"
+    assert persistent.owned_tensor_values() == ("kpt",)
     sampling = prepared.prepared_sampling
     assert sampling is not None
     assert persistent.kpt_signature == [(sampling.top_k, sampling.top_p, sampling.temperature)]
-    assert plan.capture(persistent) == "captured"
+    assert plan.body.capture(body) == "logits"
+    assert plan.capture(persistent, "logits") == "captured"
+    assert calls == [
+        ("model", device),
+        ("tail", "logits", device, "kpt", prepared.device_feedback, True, False),
+    ]
     assert plan.refresh_policy.every_replay == ("sampling",)
     assert plan.refresh_policy.full_on_batch_reset
     assert plan.refresh_policy.full_on_graph_switch
     assert plan.refresh_policy.full_without_device_feedback
     assert plan.refresh_policy.refresh_page_table_on_change
+
+
+@pytest.mark.host
+def test_capture_prime_restores_each_trace_sampling_state_after_every_plan_was_prepared(monkeypatch):
+    """The trace compiler prepares every plan before the first capture, and each
+    preparation resets the shared sampling state to its own identity. Each plan's
+    prime must reset it to that plan's request again, before its capture opens."""
+
+    runtime = make_runtime()
+    greedy = prepare(runtime, sampling_params=greedy_sampling())
+    stochastic = prepare(runtime, sampling_params=stochastic_sampling(seed=3))
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda request: "host")
+    monkeypatch.setattr(runtime, "_stage_inputs", lambda host: "device")
+    monkeypatch.setattr(runtime, "_make_device_kpt", lambda request: None)
+    resets = []
+    runtime._sampling_state_controller = SimpleNamespace(
+        reset=lambda state, sampling: resets.append(sampling.sampling_path)
+    )
+
+    plans = [runtime.capture_plan(greedy), runtime.capture_plan(stochastic)]
+    body = plans[0].body.prepare_inputs()
+    persistent = [plan.prepare_inputs(body) for plan in plans]
+
+    assert plans[0].prime(persistent[0]) is None
+    assert resets == [greedy.sampling_path, stochastic.sampling_path, greedy.sampling_path]
+    assert greedy.sampling_path != stochastic.sampling_path
+
+
+@pytest.mark.host
+def test_penalised_capture_prime_runs_the_counting_body_once_outside_the_trace(monkeypatch):
+    """Compile-only warmup never counts a sampled token, so the penalty-history
+    update has never run. The prime runs the body once, counting the token, and
+    resets the state afterwards so that phantom token is dropped."""
+
+    runtime = make_runtime()
+    penalised = prepare(
+        runtime, sampling_params=dataclasses.replace(stochastic_sampling(seed=3), presence_penalty=[1.2, 1.2])
+    )
+    assert penalised.prepared_sampling.penalties_enabled
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda request: "host")
+    monkeypatch.setattr(runtime, "_stage_inputs", lambda host: "device")
+    monkeypatch.setattr(runtime, "_make_device_kpt", lambda request: "kpt")
+    events = []
+    runtime._sampling_state_controller = SimpleNamespace(reset=lambda state, sampling: events.append("reset"))
+
+    def run_body(inputs, prepared, kpt, *, device_feedback, count_tokens=True, advance_seeds=True):
+        events.append(("body", device_feedback, count_tokens, advance_seeds))
+        return "primed"
+
+    monkeypatch.setattr(runtime, "_run_body", run_body)
+    plan = runtime.capture_plan(penalised)
+    persistent = plan.prepare_inputs(plan.body.prepare_inputs())
+    events.clear()
+
+    assert plan.prime(persistent) == "primed"
+    assert events == ["reset", ("body", False, True, False), "reset"]
 
 
 @pytest.mark.host
@@ -1423,3 +1496,409 @@ def test_host_to_device_sampling_switch_forces_a_full_trace_refresh(monkeypatch)
     # A replay that stays in the same mode does not. This second assertion is what gives
     # the test teeth: a policy that always refreshed fully would still pass without it.
     assert decisions[2].full is False
+
+
+def prepare_v1(runtime, *, positions=(7, -1), sampling_params=None, page_table=None, **commands):
+    return runtime.prepare(
+        torch.tensor([11, 0]),
+        torch.tensor(positions),
+        torch.tensor([[3, 4, 5], [6, 7, 8]], dtype=torch.int32) if page_table is None else page_table,
+        sampling_params=sampling_params,
+        reload_inputs=commands.pop("reload_inputs", True),
+        **commands,
+    )
+
+
+def submit_seeded_v1(runtime, sampling):
+    initial = prepare_v1(runtime, sampling_params=sampling, reload_sampling_params=True, reset_sampling_state=True)
+    runtime._refresh_sampling_seeds(initial)
+    runtime.note_submitted(initial)
+    return initial
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("seed", [None, 19])
+def test_v1_resident_sampling_ignores_stale_positions_and_advances_once(seed):
+    buffer = FakeLazySeedBuffer()
+    runtime = make_runtime(seed_buffer=buffer)
+    sampling = stochastic_sampling(seed)
+    initial = submit_seeded_v1(runtime, sampling)
+    before = runtime._seed_state.snapshot()
+    stale = prepare_v1(
+        runtime,
+        positions=(-100, 99999),
+        sampling_params=SamplingParams(temperature=[float("nan")], top_k=[9999], top_p=[1.0]),
+        reload_inputs=False,
+    )
+    assert stale.prepared_sampling == initial.prepared_sampling
+    runtime._refresh_sampling_seeds(stale)
+    after = runtime._seed_state.snapshot()
+    assert after.active_slots == (0,)
+    assert after.token_counters[0] == before.token_counters[0] + 1
+    assert after.token_counters[1] == 0
+    assert after.current_device_seeds[0] != before.current_device_seeds[0] or seed is None
+
+
+@pytest.mark.host
+def test_v1_page_only_copy_uses_full_scheduler_mapping_without_staging_forward_inputs(monkeypatch):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    sampling = stochastic_sampling(19)
+    initial = submit_seeded_v1(runtime, sampling)
+    table = torch.tensor([[30, 40, 50, 60], [70, 80, 90, 100]], dtype=torch.int32)
+    prepared = prepare_v1(
+        runtime,
+        positions=(-100, 99999),
+        sampling_params=sampling,
+        page_table=table,
+        reload_inputs=False,
+        reload_page_table=True,
+    )
+    assert torch.equal(prepared.page_table[:, :4], table)
+    inputs = DecodeDeviceInputs(object(), object(), object(), object())
+    persistent = DecodePersistentInputs(
+        inputs,
+        (object(), object(), object()),
+        [(initial.prepared_sampling.top_k, initial.prepared_sampling.top_p, initial.prepared_sampling.temperature)],
+        runtime._seed_device_handle(),
+    )
+    copied = []
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda _: pytest.fail("stale forward inputs were staged"))
+    monkeypatch.setattr(runtime, "_prepare_page_table_host", lambda value: value)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", lambda source, target: copied.append((source, target)))
+    runtime.refresh_trace(persistent, prepared, SimpleNamespace(full=False, page_table=True))
+    assert len(copied) == 1
+    assert copied[0][1] is inputs.page_table
+    assert torch.equal(copied[0][0][:, :4], table)
+
+
+@pytest.mark.host
+def test_v1_sampling_reload_changes_parameters_without_resetting_seed_counter():
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    submit_seeded_v1(runtime, stochastic_sampling(19))
+    before = runtime._seed_state.snapshot()
+    prepared = prepare_v1(
+        runtime,
+        positions=(-100, 99999),
+        sampling_params=stochastic_sampling(27),
+        reload_inputs=False,
+        reload_sampling_params=True,
+    )
+    runtime._refresh_sampling_seeds(prepared)
+    after = runtime._seed_state.snapshot()
+    assert after.request_seeds[0] == 27
+    assert after.token_counters[0] == before.token_counters[0] + 1
+    assert after.active_slots == (0,)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("remap", [None, [1, 0]])
+def test_v1_selected_trace_restores_resident_kpt_without_loading_new_caller_params(monkeypatch, remap):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    initial = prepare_v1(
+        runtime,
+        positions=(7, 7),
+        sampling_params=SamplingParams(temperature=[0.5, 0.8], top_k=[8, 32], top_p=[0.7, 0.9]),
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+    )
+    runtime._refresh_sampling_seeds(initial)
+    runtime.note_submitted(initial)
+    prepared = prepare_v1(
+        runtime,
+        positions=(8, 8),
+        sampling_params=SamplingParams(temperature=0.0, top_k=1, top_p=0.0),
+        slot_remap=remap,
+    )
+    # A selected trace may still hold warmup values, or values from an older layout.
+    previous = initial.prepared_sampling
+    old_k = previous.top_k if remap else (1, 1)
+    kpt = tuple(torch.tensor(values) for values in (old_k, previous.top_p, previous.temperature))
+    persistent = DecodePersistentInputs(
+        DecodeDeviceInputs(object(), object(), object(), object()),
+        kpt,
+        [(old_k, previous.top_p, previous.temperature)],
+        runtime._seed_device_handle(),
+    )
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda _: SimpleNamespace(values=lambda: ()))
+    monkeypatch.setattr(decode_module, "_copy_host_to_device", lambda *args, **kwargs: None)
+
+    def upload(buffers, request):
+        sampling = request.prepared_sampling
+        for buffer, values in zip(buffers, (sampling.top_k, sampling.top_p, sampling.temperature)):
+            buffer.copy_(torch.tensor(values))
+
+    monkeypatch.setattr(runtime, "_refresh_kpt", upload)
+    runtime.refresh_trace(persistent, prepared, SimpleNamespace(full=True, page_table=False))
+    expected_order = remap or [0, 1]
+    assert kpt[0].tolist() == [previous.top_k[row] for row in expected_order]
+    assert kpt[1].tolist() == pytest.approx([previous.top_p[row] for row in expected_order])
+    assert kpt[2].tolist() == pytest.approx([previous.temperature[row] for row in expected_order])
+
+
+@pytest.mark.host
+def test_v1_host_sampling_remaps_dormant_seed_state_once():
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    submit_seeded_v1(runtime, stochastic_sampling(19))
+    before = runtime._seed_state.snapshot()
+    prepared = prepare_v1(runtime, positions=(-1, 8), slot_remap=[1, 0])
+    runtime._refresh_sampling_seeds(prepared)
+    runtime.note_submitted(prepared)
+    after = runtime._seed_state.snapshot()
+    assert after.active_slots == (1,)
+    assert after.request_seeds[1] == before.request_seeds[0]
+    assert after.token_counters[1] == before.token_counters[0]
+    assert after.unseeded_rng_states[1] == before.unseeded_rng_states[0]
+    assert runtime._resident_sampling.active_mask == (False, True)
+
+
+@pytest.mark.host
+def test_failed_eager_forward_cannot_apply_an_absolute_remap_twice(monkeypatch):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    initial = prepare_v1(
+        runtime,
+        positions=(7, 7),
+        sampling_params=stochastic_sampling([17, 29]),
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+    )
+    runtime._refresh_sampling_seeds(initial)
+    runtime.note_submitted(initial)
+    moved = prepare_v1(runtime, positions=(8, 8), slot_remap=[1, 0])
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda _: object())
+    monkeypatch.setattr(
+        runtime, "_stage_inputs_and_kpt", lambda *args: (DecodeDeviceInputs(None, None, None, None), None)
+    )
+    monkeypatch.setattr(runtime, "_release_or_retain_transient", lambda values: [])
+
+    def fail_forward(*args, **kwargs):
+        raise RuntimeError("forward failed")
+
+    monkeypatch.setattr(runtime, "_run_body", fail_forward)
+    with pytest.raises(RuntimeError, match="forward failed"):
+        runtime.invoke(moved)
+    assert runtime._seed_state.request_seeds == [29, 17]
+    with pytest.raises(RuntimeError, match="recreate this runtime"):
+        runtime.invoke(moved)
+    with pytest.raises(RuntimeError, match="recreate this runtime"):
+        runtime.ensure_trace_safe()
+    assert runtime._seed_state.request_seeds == [29, 17]
+
+
+@pytest.mark.host
+def test_failed_synchronous_read_blocks_resubmission(monkeypatch):
+    runtime = make_runtime()
+
+    def fail_read(*args, **kwargs):
+        raise RuntimeError("read failed")
+
+    monkeypatch.setattr(runtime.config.output_reader, "read", fail_read)
+    with pytest.raises(RuntimeError, match="read failed"):
+        runtime.consume(InvocationResult(object(), None, False))
+    with pytest.raises(RuntimeError, match="recreate this runtime"):
+        prepare_v1(runtime)
+
+
+@pytest.mark.host
+def test_v1_rejects_device_penalties_without_a_native_controller():
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    prepared = prepare_v1(
+        runtime,
+        sampling_params=SamplingParams(temperature=0.8, top_k=8, top_p=0.9, presence_penalty=0.5),
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+    )
+    before = runtime._seed_state.snapshot()
+    with pytest.raises(ValueError, match="use host sampling"):
+        runtime.validate_submission(prepared)
+    assert runtime._seed_state.snapshot() == before
+    assert not runtime._submission_failed
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    "commands, message",
+    [
+        ({"reload_inputs": True, "reload_page_table": True}, "mutually exclusive"),
+        ({"reload_inputs": False, "reset_sampling_state": True}, "requires reload_inputs"),
+        ({"reload_inputs": True, "reset_batch": True}, "reset_batch"),
+        ({"reload_inputs": "false"}, "must be bool"),
+    ],
+)
+def test_v1_invalid_commands_fail_before_state_changes(commands, message, expect_error):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    before = runtime._seed_state.snapshot()
+    with expect_error((ValueError, TypeError), message):
+        prepare_v1(runtime, **commands)
+    assert runtime._seed_state.snapshot() == before
+
+
+@pytest.mark.host
+def test_v1_eager_decode_rejects_resident_inputs_before_staging(monkeypatch, expect_error):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    sampling = stochastic_sampling(19)
+    submit_seeded_v1(runtime, sampling)
+    prepared = prepare_v1(runtime, sampling_params=sampling, reload_inputs=False)
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda _: pytest.fail("resident eager inputs were staged"))
+    with expect_error(ValueError, "eager decode requires"):
+        runtime.invoke(prepared)
+
+
+@pytest.mark.host
+def test_trace_output_blocks_replay_until_copy_is_queued_and_preserves_multiple_host_leases(monkeypatch, expect_error):
+    runtime = make_runtime()
+    raw = object()
+    first = PendingRead(value=object(), events=(object(),), sequence=1, _owner=object())
+    second = PendingRead(value=object(), events=(object(),), sequence=2, _owner=object())
+    reads = iter((first, second))
+    monkeypatch.setattr(runtime.config.output_reader, "submit", lambda value: next(reads))
+    monkeypatch.setattr(
+        runtime.config.output_reader, "complete", lambda value: value.value if isinstance(value, PendingRead) else value
+    )
+    runtime.consume(InvocationResult(raw, None, True), read_from_device=False)
+    with expect_error(RuntimeError, "read outstanding"):
+        runtime.ensure_trace_safe()
+    runtime.read_decode_output(raw, async_read=True)
+    runtime.ensure_trace_safe()
+    runtime.consume(InvocationResult(raw, None, True), read_from_device=False)
+    runtime._release_external_lease(runtime._external_by_host_id[id(first.value)])
+    with expect_error(RuntimeError, "read outstanding"):
+        runtime.ensure_trace_safe()
+    runtime.read_decode_output(raw, async_read=True)
+    runtime.ensure_trace_safe()
+    assert len(runtime._external_by_host_id) == 1
+
+
+@pytest.mark.host
+def test_live_eager_decode_buffers_block_trace_until_read_completes(monkeypatch, expect_error):
+    runtime = make_runtime()
+    raw = object()
+    pending = PendingRead(value=object(), events=(object(),), sequence=1, _owner=object())
+    monkeypatch.setattr(runtime.config.output_reader, "submit", lambda value: pending)
+    monkeypatch.setattr(runtime.config.output_reader, "complete", lambda value: pending.value)
+    runtime.consume(InvocationResult(raw, (), True), read_from_device=False)
+    runtime.read_decode_output(raw, async_read=True)
+    with expect_error(RuntimeError, "read outstanding"):
+        runtime.ensure_trace_safe()
+    runtime._release_external_lease(runtime._external_by_host_id[id(pending.value)])
+    runtime.ensure_trace_safe()
+
+
+@pytest.mark.host
+def test_a_raw_output_handed_straight_to_host_processing_is_read_and_released(monkeypatch, expect_error):
+    """Synchronous plugin scheduling calls process_decode_output_host on the raw
+    output of decode_forward(read_from_device=False), without read_decode_output.
+    The output is read there and its lease released, so the next replay may run."""
+
+    runtime = make_runtime()
+    raw = object()
+    reads = []
+    monkeypatch.setattr(
+        runtime.config.output_reader, "read", lambda value, blocking: reads.append((value, blocking)) or "host"
+    )
+    monkeypatch.setattr(runtime, "_normalize_host_output", lambda host, is_tokens: (host, is_tokens))
+    runtime.consume(InvocationResult(raw, None, True), read_from_device=False)
+    with expect_error(RuntimeError, "read outstanding"):
+        runtime.ensure_trace_safe()
+
+    assert runtime.process_decode_output_host(raw, is_tokens=True) == ("host", True)
+    assert reads == [(raw, True)]
+    runtime.ensure_trace_safe()
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("salt_duplicate_seeds", (True, False))
+def test_v1_remap_and_reset_preserve_continuing_equal_seed_salt(salt_duplicate_seeds):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer(), salt_duplicate_seeds=salt_duplicate_seeds)
+    initial = prepare_v1(
+        runtime,
+        positions=(7, 7),
+        sampling_params=stochastic_sampling([19, 19]),
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+    )
+    runtime._refresh_sampling_seeds(initial)
+    runtime.note_submitted(initial)
+    salt = runtime._seed_state.salts[1]
+    # Salting separates the two equal-seed requests; without it both keep salt 0,
+    # so each one's stream depends on its seed alone.
+    assert (salt != runtime._seed_state.salts[0]) is salt_duplicate_seeds
+    assert runtime._seed_manager.salt_duplicate_seeds is salt_duplicate_seeds
+    moved = prepare_v1(
+        runtime,
+        positions=(8, -1),
+        sampling_params=stochastic_sampling(19),
+        slot_remap=[1, 1],
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+    )
+    runtime._refresh_sampling_seeds(moved)
+    assert runtime._seed_state.salts[0] == salt
+    assert runtime._seed_state.snapshot().active_slots == (0,)
+    assert runtime._seed_state.token_counters[0] == 10
+
+
+@pytest.mark.host
+def test_v1_rejected_membership_change_does_not_consume_remap(expect_error):
+    runtime = make_runtime(seed_buffer=FakeLazySeedBuffer())
+    sampling = stochastic_sampling(19)
+    submit_seeded_v1(runtime, sampling)
+    before = runtime._seed_state.snapshot()
+    invalid = prepare_v1(
+        runtime,
+        positions=(8, -1),
+        sampling_params=sampling,
+        slot_remap=[1, 0],
+        reload_sampling_params=True,
+    )
+    with expect_error(RuntimeError, "sampling membership changed"):
+        runtime._refresh_sampling_seeds(invalid)
+    assert runtime._seed_state.snapshot() == before
+
+
+@pytest.mark.host
+def test_decode_capture_restores_each_shared_sampling_identity_without_device_reset(monkeypatch):
+    runtime = make_runtime()
+    state = SimpleNamespace(static_identity=None, active_mask=())
+    resets = []
+
+    def reset(_state, sampling=None):
+        resets.append(sampling)
+        state.static_identity = None if sampling is None else sampling.sampling_path
+
+    runtime._sampling_state = state
+    runtime._sampling_state_controller = SimpleNamespace(
+        reset=reset, static_identity=lambda sampling: sampling.sampling_path
+    )
+    monkeypatch.setattr(runtime, "_prepare_inputs_host", lambda _: None)
+    monkeypatch.setattr(runtime, "_stage_inputs", lambda host: DecodeDeviceInputs(None, None, None, None))
+    monkeypatch.setattr(runtime, "_make_device_kpt", lambda prepared: None)
+    identities = []
+    monkeypatch.setattr(runtime, "_run_tail", lambda *args, **kwargs: identities.append(state.static_identity))
+    first = runtime.capture_plan(prepare(runtime, sampling_params=greedy_sampling()))
+    second = runtime.capture_plan(prepare(runtime, sampling_params=stochastic_sampling()))
+    body = first.body.prepare_inputs()
+    first_inputs = first.prepare_inputs(body)
+    second_inputs = second.prepare_inputs(body)
+    reset_count = len(resets)
+    first.prepare_capture(first_inputs)
+    first.capture(first_inputs, "logits")
+    second.prepare_capture(second_inputs)
+    second.capture(second_inputs, "logits")
+    assert identities == ["argmax", "topk"]
+    assert len(resets) == reset_count
+
+
+@pytest.mark.host
+def test_compile_only_native_sampling_warms_penalty_update_without_advancing_seeds(monkeypatch):
+    runtime = make_runtime()
+    resets = []
+    runtime._sampling_state = object()
+    runtime._sampling_state_controller = SimpleNamespace(reset=lambda *args: resets.append(args))
+    prepared = prepare(runtime, sampling_params=greedy_sampling())
+    calls = []
+    _stub_compile_only_decode(runtime, monkeypatch, lambda *args, **kwargs: calls.append(kwargs))
+    runtime.invoke(prepared, count_tokens=False)
+    assert calls[0]["count_tokens"] is True
+    assert calls[0]["advance_seeds"] is False
+    assert len(resets) == 2
+    assert runtime._resident_sampling is None

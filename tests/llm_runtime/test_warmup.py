@@ -14,19 +14,23 @@ import pytest
 import torch
 from loguru import logger
 
-from tt_transformers.llm_runtime.config import PageTableLayout, TraceConfig, WarmupConfig
+from tt_transformers.llm_runtime.config import PageTableLayout, TraceConfig, WarmupConfig, fit_paged_kv_num_blocks
 from tt_transformers.llm_runtime.decode import DecodeRuntimeConfig
 from tt_transformers.llm_runtime.output_reader import OutputReader
 from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig
-from tt_transformers.llm_runtime.prefill.plan import _padded_prefill_length
+from tt_transformers.llm_runtime.prefill.plan import _padded_prefill_length, _plan_prefill_requests
 from tt_transformers.llm_runtime.program_compiler import CompiledProgram, OutputSpec, ProgramKey
 from tt_transformers.llm_runtime.warmup import (
     CoverageAlias,
     WarmupCoordinator,
     WarmupCoordinatorConfig,
+    _build_plan,
     _resolve_coverage_manifest,
+    _warmup_sampling_params,
     resolve_prefill_warmup_seq_lens,
+    topk_warmup_sampling_variants,
 )
+from tt_transformers.modules.sampling.params import prepare_sampling_params
 
 # Every bucket up to the fixtures' 2048 chunk cap: under trace, warmup must prepare each one.
 LADDER = (128, 1024, 2048)
@@ -126,6 +130,8 @@ class Mesh:
 def make_runtime_configs(
     *,
     sampling=True,
+    num_devices=1,
+    native_sampling_state=False,
     lane_capacity=4,
     allow_force_argmax=True,
     page_table_layout=None,
@@ -135,13 +141,14 @@ def make_runtime_configs(
     can_enable_trace=None,
 ):
     mesh = Mesh()
+    mesh.shape = (1, num_devices)
     sampling_config = sampling_config or SimpleNamespace(
         allow_force_argmax=allow_force_argmax,
         max_top_k=32,
     )
     sampling_config.max_batch_size = lane_capacity
     model = model or SimpleNamespace(
-        config=SimpleNamespace(max_batch_size=lane_capacity, mesh_device=mesh, num_devices=1),
+        config=SimpleNamespace(max_batch_size=lane_capacity, mesh_device=mesh, num_devices=num_devices),
         sampling=SimpleNamespace(
             config=sampling_config,
             decode_forward=lambda logits,
@@ -156,6 +163,12 @@ def make_runtime_configs(
         vocab_size=128,
     )
     mesh = model.config.mesh_device
+    state_controller = (
+        SimpleNamespace(sampling=model.sampling, admit=lambda *args: None, decode_forward=lambda *args: None)
+        if native_sampling_state
+        else None
+    )
+    sampling_state = object() if native_sampling_state else None
     layout = page_table_layout or PageTableLayout(
         block_size=32,
         raw_capacity_width=128,
@@ -171,6 +184,8 @@ def make_runtime_configs(
             max_batch_size=lane_capacity,
             max_prefill_chunk_size=max_prefill_chunk_size,
             device_sampling_enabled=sampling,
+            sampling_state_controller=state_controller,
+            sampling_state=sampling_state,
             can_enable_trace=can_enable_trace or (lambda _sequence_length, _num_cached_tokens: True),
         ),
         DecodeRuntimeConfig.resolve(
@@ -179,6 +194,8 @@ def make_runtime_configs(
             lane_capacity=lane_capacity,
             page_table_layout=layout,
             device_sampling_enabled=sampling,
+            sampling_state_controller=state_controller,
+            sampling_state=sampling_state,
         ),
     )
 
@@ -187,6 +204,8 @@ def make_coordinator(
     *,
     trace_mode="all",
     sampling=True,
+    num_devices=1,
+    native_sampling_state=False,
     warmup_config=None,
     sequence_lengths=(128, 1024, 2048),
     lane_capacity=4,
@@ -199,6 +218,9 @@ def make_coordinator(
     eager_execution=None,
     max_prefill_chunk_size=2048,
     can_enable_trace=None,
+    penalty_state=True,
+    sequential_prefill=False,
+    fixed_prefill_batch_sizes=(),
 ):
     events = events if events is not None else []
     execution = execution or RecordingExecution(events)
@@ -222,6 +244,8 @@ def make_coordinator(
     )
     prefill_config, decode_config = make_runtime_configs(
         sampling=sampling,
+        num_devices=num_devices,
+        native_sampling_state=native_sampling_state,
         lane_capacity=lane_capacity,
         allow_force_argmax=allow_force_argmax,
         page_table_layout=layout,
@@ -229,6 +253,19 @@ def make_coordinator(
         max_prefill_chunk_size=max_prefill_chunk_size,
         can_enable_trace=can_enable_trace,
     )
+    if sampling and penalty_state:
+        # A runtime that owns device penalty state, as the executors with a SamplingState1D do.
+        controller = SimpleNamespace(sampling=prefill_config.model.sampling, admit=lambda *args, **kwargs: None)
+        prefill_config = replace(prefill_config, sampling_state_controller=controller, sampling_state=object())
+    if sequential_prefill:
+        prefill_config = replace(prefill_config, disable_batched_prefill=True)
+    if fixed_prefill_batch_sizes:
+        prefill_config = replace(
+            prefill_config,
+            supports_batched_prefill=True,
+            max_prefill_batch_size=32,
+            fixed_prefill_batch_sizes=fixed_prefill_batch_sizes,
+        )
     eager = eager_execution or execution
     eager.prefill = SimpleNamespace(config=prefill_config)
     eager.decode = SimpleNamespace(config=decode_config)
@@ -257,7 +294,15 @@ def make_coordinator(
         ("warmup_prefill", ("self", "kv_cache", "can_sample_on_device", "enable_trace")),
         (
             "warmup_decode",
-            ("self", "kv_cache", "max_batch_size", "num_blocks", "can_sample_on_device", "enable_trace"),
+            (
+                "self",
+                "kv_cache",
+                "max_batch_size",
+                "num_blocks",
+                "can_sample_on_device",
+                "enable_trace",
+                "can_sample_device_grammar",
+            ),
         ),
     ],
 )
@@ -266,9 +311,10 @@ def test_warmup_signatures_match_registered_plugin_contract(method_name, paramet
 
     assert tuple(parameters) == parameter_names
     assert parameters["self"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    optional = {"can_sample_device_grammar": False}
     for name in parameter_names[1:]:
         assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
-        assert parameters[name].default is inspect.Parameter.empty
+        assert parameters[name].default is optional.get(name, inspect.Parameter.empty)
 
 
 @pytest.mark.host
@@ -457,7 +503,11 @@ def test_resolved_config_is_frozen_and_owns_both_coverage_plans(expect_error):
     )
 
     assert coordinator.config.eager_plan.decode == (coordinator.config.eager_plan.decode[0],)
-    assert [case.sampling_path for case in coordinator.config.sampled_plan.decode] == ["logits", "argmax"]
+    assert [(case.sampling_path, case.penalties) for case in coordinator.config.sampled_plan.decode] == [
+        ("logits", False),
+        ("argmax", False),
+        ("argmax", True),
+    ]
     with expect_error(AttributeError, "cannot assign"):
         coordinator.config.lane_batch_size = 4
 
@@ -624,6 +674,169 @@ def test_q128_batches_are_capped_by_lane_and_non128_is_batch_one():
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("sampling", [False, True])
+def test_sequential_prefill_warms_only_batch_one(sampling):
+    """A runtime that never folds prompts runs every prefill at batch 1, so the
+    128 bucket's batch ladder would compile programs nothing invokes."""
+    config = WarmupConfig(prefill_batch_sizes=(1, 2, 4, 8, 16, 32))
+    coordinator, execution, *_ = make_coordinator(
+        warmup_config=config, lane_capacity=8, sampling=sampling, sequential_prefill=True
+    )
+
+    assert coordinator.config.sequential_prefill is True
+    for plan in (coordinator.config.eager_plan, coordinator.config.sampled_plan):
+        assert plan.prefill
+        assert {case.batch_size for case in plan.prefill} == {1}
+    coordinator.warmup_prefill(kv_cache="cache", enable_trace=False, can_sample_on_device=sampling)
+    assert {int(call["tokens"].shape[0]) for call in execution.prefill_calls} == {1}
+
+
+@pytest.mark.host
+def test_coordinator_rejects_a_runtime_with_another_prefill_batching_policy():
+    coordinator, execution, *_ = make_coordinator(sequential_prefill=True)
+    execution.eager_executor.prefill = SimpleNamespace(
+        config=replace(execution.eager_executor.prefill.config, disable_batched_prefill=False)
+    )
+
+    with pytest.raises(ValueError, match="prefill batching policy"):
+        WarmupCoordinator(
+            config=coordinator.config,
+            execution=execution,
+            ensure_sampling_buffers=lambda: None,
+            validate_bound_cache=lambda value: None,
+        )
+
+
+@pytest.mark.host
+def test_fixed_prefill_ladder_is_one_and_the_fixed_batch_at_its_bucket_only():
+    # The configured ladder is not consulted once the runtime has fixed waves.
+    config = WarmupConfig(prefill_seq_lens=LADDER, prefill_batch_sizes=(1, 2, 4, 8))
+    coordinator, *_ = make_coordinator(
+        warmup_config=config,
+        sequence_lengths=LADDER,
+        lane_capacity=16,
+        fixed_prefill_batch_sizes=((128, 16),),
+    )
+
+    for plan in (coordinator.config.eager_plan, coordinator.config.sampled_plan):
+        uncached = {(case.sequence_length, case.batch_size) for case in plan.prefill if not case.cached_tokens}
+        assert uncached == {(128, 1), (128, 16), (1024, 1), (2048, 1)}
+        assert all(case.batch_size == 1 for case in plan.prefill if case.cached_tokens)
+    sampled_16 = {
+        (case.sampling_path, case.penalties)
+        for case in coordinator.config.sampled_plan.prefill
+        if case.batch_size == 16
+    }
+    assert sampled_16 == {("logits", False), ("topk", False), ("topk", True)}
+    assert coordinator.config.fixed_prefill_batch_sizes == ((128, 16),)
+
+
+@pytest.mark.host
+def test_fixed_prefill_ladder_round_trips_through_page_table_layout_replacement():
+    coordinator, *_ = make_coordinator(
+        warmup_config=WarmupConfig(prefill_seq_lens=LADDER),
+        sequence_lengths=LADDER,
+        lane_capacity=16,
+        fixed_prefill_batch_sizes=((128, 16),),
+    )
+    original = coordinator.config
+
+    coordinator.configure_page_table_layout(PageTableLayout(32, 4, 64, 8))
+
+    replaced = coordinator.config
+    assert replaced.fixed_prefill_batch_sizes == original.fixed_prefill_batch_sizes
+    assert {case.batch_size for case in replaced.eager_plan.prefill if case.sequence_length == 128} == {1, 16}
+    # Rebuilding from the stored policy reproduces the replaced plans exactly.
+    assert replace(replaced) == replaced
+
+
+@pytest.mark.host
+def test_fixed_prefill_warmup_compiles_the_fixed_wave(monkeypatch):
+    monkeypatch.delenv("DISABLE_BATCHED_PREFILL", raising=False)
+    coordinator, execution, *_ = make_coordinator(
+        trace_mode="none",
+        warmup_config=WarmupConfig(prefill_seq_lens=LADDER),
+        sequence_lengths=LADDER,
+        lane_capacity=16,
+        fixed_prefill_batch_sizes=((128, 16),),
+    )
+
+    coordinator.warmup_prefill(kv_cache="cache", enable_trace=False, can_sample_on_device=False)
+
+    regular = sorted(
+        (int(call["tokens"].shape[-1]), int(call["tokens"].shape[0]))
+        for call in execution.prefill_calls
+        if call["start_pos"] is None
+    )
+    assert regular == [(128, 1), (128, 16), (1024, 1), (2048, 1)]
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("can_sample_on_device", (False, True), ids=("host-sampling", "device-sampling"))
+def test_fixed_prefill_warmup_fills_the_full_wave_before_a_lone_row_under_decode_trace(
+    monkeypatch, can_sample_on_device
+):
+    # A lone row compiles the same F-row program as a full wave but fills only
+    # row 0's KV, and a compiled program is not run again. With prefill eager
+    # and decode traced nothing else fills rows 1..F-1 before serving, so the
+    # full wave must reach the fixed bucket first.
+    monkeypatch.delenv("DISABLE_BATCHED_PREFILL", raising=False)
+    coordinator, execution, trace_compiler, *_ = make_coordinator(
+        trace_mode="decode_only",
+        warmup_config=WarmupConfig(prefill_seq_lens=LADDER),
+        sequence_lengths=LADDER,
+        lane_capacity=16,
+        fixed_prefill_batch_sizes=((128, 16),),
+    )
+
+    coordinator.warmup_prefill(kv_cache="cache", enable_trace=False, can_sample_on_device=can_sample_on_device)
+    coordinator.warmup_decode(
+        kv_cache="cache",
+        enable_trace=True,
+        max_batch_size=16,
+        num_blocks=8,
+        can_sample_on_device=can_sample_on_device,
+    )
+
+    rows_at_bucket = [
+        int(call["tokens"].shape[0])
+        for call in execution.prefill_calls
+        if call["start_pos"] is None and _padded_prefill_length(int(call["tokens"].shape[-1])) == 128
+    ]
+    assert rows_at_bucket[0] == 16
+    assert set(rows_at_bucket) == {1, 16}
+    assert trace_compiler.calls == 1
+
+
+@pytest.mark.host
+def test_fixed_prefill_warmup_refuses_a_wave_wider_than_the_lane(expect_error):
+    with expect_error(ValueError, "fixed prefill batch 16 at bucket 128 exceeds lane batch size 8"):
+        _build_plan(
+            warmup=WarmupConfig(),
+            layout=PageTableLayout(32, 128, 192, 128),
+            prefill_sequence_lengths=LADDER,
+            lane_batch_size=8,
+            allow_force_argmax=False,
+            can_sample_on_device=False,
+            fixed_prefill_batch_sizes=((128, 16),),
+        )
+
+
+@pytest.mark.host
+def test_coordinator_refuses_runtimes_with_other_fixed_prefill_batches(expect_error):
+    coordinator, execution, *_ = make_coordinator(lane_capacity=16, fixed_prefill_batch_sizes=((128, 16),))
+    execution.prefill = SimpleNamespace(config=replace(execution.prefill.config, fixed_prefill_batch_sizes=()))
+
+    with expect_error(ValueError, "fixed prefill batch sizes"):
+        WarmupCoordinator(
+            config=coordinator.config,
+            execution=execution,
+            ensure_sampling_buffers=lambda: None,
+            validate_bound_cache=lambda _value: None,
+        )
+
+
+@pytest.mark.host
 def test_sampling_paths_include_forced_prefill_topk_and_opt_in_true_topk_decode():
     config = WarmupConfig(prefill_seq_lens=LADDER, prefill_batch_sizes=(1,), include_decode_top_k=True)
     coordinator, execution, *_ = make_coordinator(warmup_config=config, sequence_lengths=LADDER, lane_capacity=2)
@@ -647,6 +860,130 @@ def test_sampling_paths_include_forced_prefill_topk_and_opt_in_true_topk_decode(
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("allow_force_argmax", [True, False])
+def test_device_sampling_warms_a_penalised_twin_of_every_sampled_case(allow_force_argmax):
+    """Penalties select their own program and trace variant, which activation forbids compiling later.
+
+    A penalised request keeps its sampling path (a greedy one is argmax when
+    forced argmax is allowed), so every case that samples on device, prefill
+    cached or not and decode, needs a penalised twin. Without device sampling
+    there is nothing to warm.
+    """
+
+    config = WarmupConfig(prefill_seq_lens=LADDER, prefill_batch_sizes=(1, 2))
+    coordinator, *_ = make_coordinator(
+        warmup_config=config, sequence_lengths=LADDER, lane_capacity=2, allow_force_argmax=allow_force_argmax
+    )
+    sampled = coordinator.config.sampled_plan
+    cases = (*sampled.prefill, *sampled.decode)
+
+    penalised = {replace(case, penalties=False) for case in cases if case.penalties}
+    assert penalised == {case for case in cases if not case.penalties and case.sampling_path != "logits"}
+    eager = coordinator.config.eager_plan
+    assert not any(case.penalties for case in (*eager.prefill, *eager.decode))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(("num_devices", "penalty_state"), [(1, True), (8, False), (8, True)])
+def test_sampled_cases_warm_top_k_logprobs_variants_where_logprobs_run_on_device(num_devices, penalty_state):
+    """Only 8- and 32-chip meshes compute logprobs on device. There, every sampled
+    prefill and decode case on the top-k path also warms its logprobs variant,
+    crossed with the penalty variants; argmax never takes logprobs."""
+
+    config = WarmupConfig(prefill_seq_lens=LADDER, prefill_batch_sizes=(1,), include_decode_top_k=True)
+    coordinator, *_ = make_coordinator(
+        warmup_config=config,
+        sequence_lengths=LADDER,
+        lane_capacity=2,
+        num_devices=num_devices,
+        penalty_state=penalty_state,
+    )
+    sampled = coordinator.config.sampled_plan
+    on_device = num_devices in (8, 32)
+
+    assert coordinator.config.logprobs_variants is on_device
+    expected = {
+        (penalties, logprobs)
+        for penalties in ((False, True) if penalty_state else (False,))
+        for logprobs in ((False, True) if on_device else (False,))
+    }
+    for cases in (sampled.prefill, sampled.decode):
+        assert not any(case.logprobs and case.sampling_path != "topk" for case in cases)
+        variants = {}
+        for case in cases:
+            if case.sampling_path == "topk":
+                key = (case.batch_size, case.sequence_length, case.cached_tokens)
+                variants.setdefault(key, set()).add((case.penalties, case.logprobs))
+        assert variants and all(found == expected for found in variants.values())
+    sampled_decode = [case for case in sampled.decode if case.sampling_path != "logits"]
+    assert len(sampled_decode) == len(expected) + (2 if penalty_state else 1)
+    assert len(sampled_decode) <= 6
+    logprobs_case = next((case for case in sampled.decode if case.logprobs), None)
+    if logprobs_case is not None:
+        assert _warmup_sampling_params(logprobs_case, 2).enable_log_probs is True
+
+
+@pytest.mark.host
+def test_runtime_without_penalty_state_warms_no_penalised_twin():
+    """Without device penalty state a penalised request samples on host, so no twin is warmed."""
+
+    config = WarmupConfig(prefill_seq_lens=LADDER, prefill_batch_sizes=(1, 2))
+    coordinator, *_ = make_coordinator(
+        warmup_config=config, sequence_lengths=LADDER, lane_capacity=2, penalty_state=False
+    )
+    sampled = coordinator.config.sampled_plan
+
+    assert coordinator.config.penalty_variants is False
+    assert not any(case.penalties for case in (*sampled.prefill, *sampled.decode))
+    assert any(case.sampling_path != "logits" for case in sampled.prefill)
+    assert len(topk_warmup_sampling_variants(1, penalties=False)) == 1
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("penalties", (False, True))
+def test_topk_warmup_variants_add_a_logprobs_variant_of_each_where_logprobs_run_on_device(penalties):
+    """The executors prime the Q128 single-user top-k programs for every tile start
+    with these variants, so where logprobs run on device each needs its logprobs
+    twin too: a short prompt with logprobs runs one of those programs."""
+
+    def penalised(params):
+        return params.presence_penalty is not None and bool(torch.as_tensor(params.presence_penalty).any())
+
+    plain = topk_warmup_sampling_variants(1, penalties=penalties)
+    variants = topk_warmup_sampling_variants(1, penalties=penalties, logprobs=True)
+
+    assert len(variants) == 2 * len(plain)
+    assert [bool(params.enable_log_probs) for params in variants] == [False] * len(plain) + [True] * len(plain)
+    assert [penalised(params) for params in variants] == [penalised(params) for params in plain] * 2
+
+
+@pytest.mark.host
+def test_penalised_warmup_params_select_the_penalties_variant():
+    coordinator, execution, *_ = make_coordinator(
+        trace_mode="none",
+        warmup_config=WarmupConfig(prefill_seq_lens=(128,), prefill_batch_sizes=(1,)),
+        sequence_lengths=(128,),
+        lane_capacity=2,
+    )
+
+    coordinator.warmup_decode(
+        kv_cache="cache", enable_trace=False, max_batch_size=2, num_blocks=8, can_sample_on_device=True
+    )
+
+    prepared = [
+        prepare_sampling_params(call["sampling_params"], 2, max_device_top_k=32, allow_force_argmax=True)
+        for call in execution.decode_calls
+        if call["sampling_params"] is not None
+    ]
+    assert [(params.sampling_path, params.penalties_enabled) for params in prepared] == [
+        ("argmax", False),
+        ("argmax", True),
+    ]
+    # Decode warmup has no prompt history, which a repetition penalty needs.
+    assert all(float(value) == 1.0 for value in prepared[1].repetition_penalty)
+
+
+@pytest.mark.host
 def test_q128_single_topk_primes_all_tile_ends():
     config = WarmupConfig(prefill_seq_lens=(128,), prefill_batch_sizes=(1,))
     coordinator, execution, *_ = make_coordinator(
@@ -664,8 +1001,9 @@ def test_q128_single_topk_primes_all_tile_ends():
         and float(call["sampling_params"].temperature[0]) == 1.0
         and call["start_pos"] is None
     ]
-    assert [int(call["prompt_lens"][0]) for call in topk_calls] == [32, 64, 96, 128]
-    assert [int(call["tokens"].shape[-1]) for call in topk_calls] == [32, 64, 96, 128]
+    # The plain and the penalised top-k variants each prime every tile end.
+    assert [int(call["prompt_lens"][0]) for call in topk_calls] == [32, 64, 96, 128] * 2
+    assert [int(call["tokens"].shape[-1]) for call in topk_calls] == [32, 64, 96, 128] * 2
     argmax_calls = [
         call
         for call in execution.prefill_calls
@@ -673,7 +1011,7 @@ def test_q128_single_topk_primes_all_tile_ends():
         and float(call["sampling_params"].temperature[0]) == 0.0
         and call["start_pos"] is None
     ]
-    assert [int(call["prompt_lens"][0]) for call in argmax_calls] == [32, 64, 96, 128]
+    assert [int(call["prompt_lens"][0]) for call in argmax_calls] == [32, 64, 96, 128] * 2
 
 
 @pytest.mark.host
@@ -1058,7 +1396,9 @@ def test_failed_case_is_not_marked_complete_and_retry_skips_completed_case(expec
         num_blocks=8,
         can_sample_on_device=True,
     )
-    assert len(execution.decode_calls) == 2
+    # The retry skips the completed logits case and compiles the failed greedy
+    # case and the penalised top-k case.
+    assert len(execution.decode_calls) == 3
 
 
 @pytest.mark.host
@@ -1352,6 +1692,60 @@ def test_the_top_bucket_warms_a_prefix_cached_prompt_that_fits_beside_its_prefix
     assert sorted(length for length in _uncached_prefill_lengths(eager) if length > 1024) == [1472, 1504]
 
 
+@pytest.mark.host
+@pytest.mark.parametrize("max_seq_len", [256, 500, 512, 768])
+def test_every_warmup_prefill_plans_inside_the_page_table_below_1024_tokens(max_seq_len):
+    # The prefix-cached case at the 1024 bucket runs one cached block plus the
+    # rest of the servable length. That tail pads to 1024 tokens however short
+    # max_seq_len is, so the chunk ends 1024 tokens past the cached block.
+    layout = PageTableLayout.resolve(
+        block_size=32,
+        model_max_sequence_length=max_seq_len,
+        physical_num_blocks=fit_paged_kv_num_blocks(1, max_seq_len=max_seq_len, block_size=32),
+        max_prefill_chunk_size=min(2048, max_seq_len),
+    )
+    runtime = SimpleNamespace(
+        max_prefill_chunk_size=2048, max_seq_len=max_seq_len, trace_prefill_supported_seq_lens=(128,)
+    )
+    lengths = resolve_prefill_warmup_seq_lens(runtime, TraceConfig("decode_only"))
+    assert lengths == (128, 1024)
+    execution = RecordingExecution()
+    coordinator, *_ = make_coordinator(
+        trace_mode="decode_only",
+        sampling=False,
+        warmup_config=WarmupConfig(prefill_batch_sizes=(1,)),
+        sequence_lengths=lengths,
+        lane_capacity=1,
+        execution=execution,
+        page_table_layout=layout,
+    )
+
+    coordinator.warmup_prefill(enable_trace=False, **PREFILL_KWARGS)
+
+    servable_length = layout.raw_capacity_width * layout.block_size
+    assert (32, servable_length) in {
+        (0 if call["start_pos"] is None else int(call["start_pos"][0]), int(call["prompt_lens"][0]))
+        for call in execution.prefill_calls
+    }
+    for call in execution.prefill_calls:
+        # The arguments PrefillRuntime.prepare plans every prefill with.
+        (request,) = _plan_prefill_requests(
+            tokens=call["tokens"],
+            page_table=call["page_table"],
+            prompt_lens=call["prompt_lens"],
+            start_pos=call["start_pos"],
+            empty_slots=call["empty_slots"],
+            block_size=layout.block_size,
+            max_batch_size=1,
+            max_prefill_chunk_size=2048,
+            supports_batched_prefill=True,
+            max_actual_page_table_width=layout.raw_capacity_width,
+            canonical_page_table_width=layout.prefill_width,
+        )
+        last_chunk = request.chunks[-1]
+        assert last_chunk.chunk_start_idx + last_chunk.chunk_size <= layout.prefill_width * layout.block_size
+
+
 def _complete_trace_warmup(coordinator, *, trace_prefill):
     coordinator.warmup_prefill(enable_trace=trace_prefill, **PREFILL_KWARGS)
     coordinator.warmup_decode(enable_trace=True, **DECODE_KWARGS)
@@ -1452,3 +1846,56 @@ def test_eager_qwen_compat_executor_config_keeps_its_warmup_lengths(model_id):
     model = SimpleNamespace(model_args=runtime, config=SimpleNamespace(max_seq_len=4096, max_batch_size=32))
     compat = hf_generator._compat_executor_config(model, trace_mode="none", device_sampling_enabled=False)
     assert compat.warmup.prefill_seq_lens == tuple(getattr(runtime, "trace_prefill_supported_seq_lens", (128, 1024)))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("decode_first", (False, True))
+def test_decode_only_capture_waits_for_complete_eager_prefill_in_both_orders(decode_first):
+    coordinator, _, trace_compiler, *_ = make_coordinator(trace_mode="decode_only", sampling=False)
+
+    def prefill():
+        coordinator.warmup_prefill(kv_cache="cache", enable_trace=False, can_sample_on_device=False)
+
+    def decode():
+        coordinator.warmup_decode(
+            kv_cache="cache", enable_trace=True, can_sample_on_device=False, max_batch_size=4, num_blocks=128
+        )
+
+    first, second = (decode, prefill) if decode_first else (prefill, decode)
+    first()
+    assert trace_compiler.calls == 0
+    second()
+    assert trace_compiler.calls == 1
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("penalty_state", (False, True))
+def test_prefill_and_decode_warmup_register_every_sampling_variant_once(penalty_state):
+    coordinator, execution, trace_compiler, *_ = make_coordinator(penalty_state=penalty_state)
+
+    def warmup():
+        coordinator.warmup_prefill(kv_cache="cache", enable_trace=True, can_sample_on_device=True)
+        coordinator.warmup_decode(
+            kv_cache="cache", enable_trace=True, can_sample_on_device=True, max_batch_size=4, num_blocks=128
+        )
+
+    warmup()
+    # Logprobs twins are not warmed: only the penalised twin varies a sampled case.
+    expected = {(penalties, False) for penalties in ((False, True) if penalty_state else (False,))}
+    for calls in (execution.prefill_calls, execution.decode_calls):
+        variants_by_request = {}
+        for call in calls:
+            sampling = call["sampling_params"]
+            if sampling is None:
+                continue
+            positions = None if call["start_pos"] is None else tuple(call["start_pos"].tolist())
+            key = tuple(call["tokens"].shape), positions, bool(torch.all(sampling.temperature == 0))
+            penalised = bool(torch.as_tensor(sampling.presence_penalty).ne(0).any())
+            logprobs = bool(torch.as_tensor(sampling.enable_log_probs).any())
+            variants_by_request.setdefault(key, set()).add((penalised, logprobs))
+        assert variants_by_request
+        assert all(variants == expected for variants in variants_by_request.values())
+    counts = len(execution.prefill_calls), len(execution.decode_calls)
+    warmup()
+    assert (len(execution.prefill_calls), len(execution.decode_calls)) == counts
+    assert trace_compiler.calls == 1

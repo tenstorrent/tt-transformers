@@ -68,6 +68,10 @@ include-package-data = false
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"tt_transformers.ops.moe" = ["kernels/*.cpp", "kernels/*.hpp"]
+"tt_transformers.ops.sampling" = ["kernels/**/*.cpp"]
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"
@@ -90,6 +94,7 @@ files = [
   "src/tt_transformers/mesh_utils.py",
   "src/tt_transformers/sampling/sampling_params.py",
   "src/tt_transformers/tensor_utils.py",
+  "src/tt_transformers/vllm_registry.py",
 ]
 warn_unused_configs = true
 check_untyped_defs = true

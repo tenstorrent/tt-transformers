@@ -30,12 +30,18 @@ HF generation and vLLM entry points
 - `tt_transformers.models` owns checkpoint adaptation, model-specific tensor
   layout, executor policy, and generator facades. Each concrete model keeps
   its tensor implementation in `model.py`, its executor-backed HF interface
-  in `hf_generator.py`, and its vLLM interface in `vllm_generator.py`.
+  in `hf_generator.py`, and its vLLM interface in `vllm_generator.py`. That
+  interface subclasses the shared `llm_runtime.vllm_facade.VLLMGeneratorFacade`,
+  which normalizes and dispatches every vLLM call, and adds the model's
+  capability declaration and construction.
 
 Static choices such as topology and program configuration are resolved during
 construction. Device resources have explicit owners and ordered, idempotent
 cleanup paths. Production code never imports repository examples, tests, or
 qualification helpers.
+
+See [vLLM decode and trace lifecycle](vllm-decode.md) for reload commands,
+resident state, output ownership, and capture preparation.
 
 All model APIs are experimental until their support manifests say otherwise.
 

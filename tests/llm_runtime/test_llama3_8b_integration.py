@@ -18,6 +18,7 @@ from tt_transformers.llm_runtime.config import PagedKVCacheConfig, PageTableLayo
 from tt_transformers.llm_runtime.execution import EagerExecutor, TracedExecutor
 from tt_transformers.llm_runtime.lane_group import LaneGroupExecutor
 from tt_transformers.llm_runtime.warmup import _build_plan
+from tt_transformers.models import executor as shared_model_executor
 from tt_transformers.models import llama3_executor as llama3_family_executor
 from tt_transformers.models.llama3_8b import hf_generator as llama_executor
 from tt_transformers.models.llama3_8b import model as llama_model
@@ -134,9 +135,12 @@ def test_executor_resolves_batched_prefill_policy(
                 raise AssertionError("construction-policy test must not execute sampling")
 
         class _SamplingState:
-            def __init__(self, sampling):
+            def __init__(self, sampling, *, seed_manager_factory=None, history_width=None):
                 self.sampling = sampling
-                self.seed_manager = SimpleNamespace()
+                # Report the salting policy the executor asked its seed manager for.
+                self.seed_manager = SimpleNamespace(
+                    salt_duplicate_seeds=getattr(seed_manager_factory, "keywords", {}).get("salt_duplicate_seeds", True)
+                )
 
             def create_state(self):
                 return SimpleNamespace(seed_state=SimpleNamespace(capacity=32))
@@ -151,7 +155,9 @@ def test_executor_resolves_batched_prefill_policy(
                 return None
 
         monkeypatch.setattr(llama3_family_executor, "Sampling1D", _Sampling)
-        monkeypatch.setattr(llama3_family_executor, "SamplingState1D", _SamplingState)
+        # The executor builds its controller through the shared helper.
+        monkeypatch.setattr(shared_model_executor, "Sampling1D", _Sampling)
+        monkeypatch.setattr(shared_model_executor, "SamplingState1D", _SamplingState)
         sampler = _Sampling()
         sampler.config = SimpleNamespace(
             is_resolved=lambda: True,
@@ -167,6 +173,22 @@ def test_executor_resolves_batched_prefill_policy(
     assert executor.prefill_runtime.config.disable_batched_prefill is expected_disabled
     assert executor.prefill_runtime.config.max_prefill_batch_size == 32
     assert executor.prefill_runtime.config.batched_prefill_batched_extract is True
+
+
+@pytest.mark.host
+def test_executor_installs_q128_topk_tile_warmup(monkeypatch):
+    # A 32-row sampler selects one Q128 top-k program per last-token tile even
+    # when the lane batch is below 32, where the coordinator primes only the
+    # final tile; the executor must prime the other three before activation.
+    core = SimpleNamespace()
+    model_executor = create_autospec(llama3_family_executor.ModelExecutor, return_value=core)
+    monkeypatch.setattr(llama3_family_executor, "ModelExecutor", model_executor)
+
+    executor = llama_executor.Llama3Executor(_model(), _runtime_config(), _config("all"))
+
+    assert core._q128_topk_tile_ends_warmed == set()
+    assert model_executor.call_args.kwargs["prefill_warmup"] is llama3_family_executor._warmup_q128_around_prefill
+    assert callable(executor._warmup_q128_topk_tile_ends)
 
 
 @pytest.mark.host
@@ -245,6 +267,10 @@ def test_model_owned_executor_constructs_exact_composition(mode):
                 "output_tokens",
                 "slot_remap",
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
                 "execution",
             ),
         ),
@@ -273,8 +299,13 @@ def test_model_owned_executor_constructs_exact_composition(mode):
                 "output_tokens",
                 "slot_remap",
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
                 "read_from_device",
                 "execution",
+                "defer_device_sampling",
             ),
         ),
         ("read_decode_output", ("self", "tt_out"), ("async_read",)),
@@ -292,7 +323,14 @@ def test_model_owned_executor_constructs_exact_composition(mode):
         (
             "warmup_model_decode",
             ("self",),
-            ("kv_cache", "max_batch_size", "num_blocks", "can_sample_on_device", "enable_trace"),
+            (
+                "kv_cache",
+                "max_batch_size",
+                "num_blocks",
+                "can_sample_on_device",
+                "enable_trace",
+                "can_sample_device_grammar",
+            ),
         ),
     ],
 )
@@ -318,9 +356,14 @@ def test_model_owned_executor_has_exact_call_contract(method_name, positional_na
     }[method_name]
     special_defaults = {
         "reset_batch": False,
+        "reload_page_table": False,
+        "reload_sampling_params": False,
+        "reset_sampling_state": False,
         "read_from_device": True,
         "async_read": False,
         "is_tokens": False,
+        "defer_device_sampling": False,
+        "can_sample_device_grammar": False,
     }
 
     assert tuple(parameters) == positional_names + keyword_only_names
@@ -427,6 +470,10 @@ def test_model_owned_executor_validates_cache_then_omits_it_from_execution():
                 "output_tokens",
                 "slot_remap",
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
             ),
         ),
         (
@@ -454,6 +501,10 @@ def test_model_owned_executor_validates_cache_then_omits_it_from_execution():
                 "output_tokens",
                 "slot_remap",
                 "reset_batch",
+                "reload_inputs",
+                "reload_page_table",
+                "reload_sampling_params",
+                "reset_sampling_state",
                 "read_from_device",
             ),
         ),
@@ -869,8 +920,10 @@ def test_generator_constructs_model_owned_lane_configs_with_exact_decode_coverag
             allow_force_argmax=True,
             can_sample_on_device=device_sampling_enabled,
         )
-        assert [case.sampling_path for case in plan.decode] == (
-            ["logits", "argmax", "topk"] if device_sampling_enabled else ["logits"]
+        assert [(case.sampling_path, case.penalties) for case in plan.decode] == (
+            [("logits", False), ("argmax", False), ("topk", False), ("argmax", True), ("topk", True)]
+            if device_sampling_enabled
+            else [("logits", False)]
         )
     assert isinstance(generator._adapter.config, llama_generator.VLLMAdapterConfig)
     assert vars(generator._adapter) == {"config": generator._adapter.config}
@@ -965,6 +1018,10 @@ class _RecordingTarget:
         output_tokens: Any = None,
         slot_remap: Any = None,
         reset_batch: bool = False,  # ↓ State transition
+        reload_inputs=None,
+        reload_page_table=False,
+        reload_sampling_params=False,
+        reset_sampling_state=False,
         read_from_device: bool = True,  # ↓ Output policy
         execution: EagerExecutor | TracedExecutor | None = None,  # ↓ Internal dispatch
     ) -> str:

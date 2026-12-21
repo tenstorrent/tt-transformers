@@ -102,6 +102,7 @@ class PrefillRuntime:
                 run_hidden_body=lambda *args, **kwargs: self._run_hidden_body(*args, **kwargs),
                 run_chunk_hidden_body=lambda *args, **kwargs: self._run_chunk_hidden_body(*args, **kwargs),
                 release_transient=lambda values: self._release_or_retain_transient(values),
+                prepare_sampling_state=lambda prepared: self._prepare_sampling_state(prepared, count_tokens=True),
                 trace_capture_prime_sequence_lengths=config.trace_capture_prime_sequence_lengths,
             )
         )
@@ -204,6 +205,7 @@ class PrefillRuntime:
             max_prefill_batch_size=self.config.max_prefill_batch_size,
             max_actual_page_table_width=layout.raw_capacity_width,
             canonical_page_table_width=layout.prefill_width,
+            fixed_prefill_batch_sizes=self.config.fixed_prefill_batch_sizes,
         )
         prepared = []
         pending_slot_remap = slot_remap

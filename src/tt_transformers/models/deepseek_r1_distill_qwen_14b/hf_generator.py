@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -17,6 +18,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, Genera
 
 from tt_transformers.cache_environment import (
     environment_flag,
+    hf_model_name,
     offline_mode,
     report_model_preflight,
     resolve_model_cache,
@@ -30,10 +32,11 @@ from tt_transformers.llm_runtime.config import (
     fit_paged_kv_num_blocks,
 )
 from tt_transformers.llm_runtime.decode import DecodeRuntime, DecodeRuntimeConfig
+from tt_transformers.llm_runtime.device_grammar import DeviceGrammarExecutorMixin
 from tt_transformers.llm_runtime.execution import EagerExecutor, TracedExecutor
 from tt_transformers.llm_runtime.output_reader import OutputReader
 from tt_transformers.llm_runtime.paged_kv_cache import PagedKVCacheManager
-from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig
+from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig, validate_prefill_policy
 from tt_transformers.llm_runtime.prefill.runtime import PrefillRuntime
 from tt_transformers.llm_runtime.program_compiler import ProgramCompiler
 from tt_transformers.llm_runtime.tensor_resources import attach_cleanup_failures
@@ -42,6 +45,7 @@ from tt_transformers.llm_runtime.warmup import (
     WarmupCoordinator,
     WarmupCoordinatorConfig,
     resolve_prefill_warmup_seq_lens,
+    topk_warmup_sampling_variants,
 )
 from tt_transformers.models.deepseek_r1_distill_qwen_14b import weight_utils
 from tt_transformers.models.deepseek_r1_distill_qwen_14b.model import (
@@ -56,7 +60,8 @@ from tt_transformers.models.deepseek_r1_distill_qwen_14b.model import (
     build_deepseek_r1_distill_qwen_14b_transformer_config,
 )
 from tt_transformers.modules.sampling.sampling_1d import Sampling1D
-from tt_transformers.sampling.sampling_params import SamplingParams
+from tt_transformers.modules.sampling.sampling_state_1d import SamplingState1D
+from tt_transformers.modules.sampling.seed_manager_1d import SeedManager1D
 
 DEFAULT_HF_MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B"
 DEFAULT_HF_REVISION = "1df8507178afcc1bef68cd8c393f61a886323761"
@@ -397,7 +402,7 @@ def _load_model(
     try:
         max_prefill_chunk_size = 2048
         runtime_config = DeepSeekR1Qwen14BRuntimeConfig(
-            model_name=Path(hf_model).name,
+            model_name=hf_model_name(hf_model),
             model_cache_path=cache_path,
             max_prefill_chunk_size=max_prefill_chunk_size,
             max_context_len=int(hf_config.max_position_embeddings),
@@ -432,6 +437,12 @@ class DeepSeekR1Qwen14BExecutorConfig:
     warmup: WarmupConfig
     paged_kv_cache: PagedKVCacheConfig
     device_sampling_enabled: bool
+    # Prefill one sequence per pass (see ``ModelExecutorConfig.sequential_prefill``).
+    sequential_prefill: bool = False
+    # Fixed-shape batched prefill (see ``ModelExecutorConfig.fixed_prefill_batch_sizes``).
+    fixed_prefill_batch_sizes: tuple[tuple[int, int], ...] = ()
+    # Distinct streams for equal explicit seeds (see ``ModelExecutorConfig.salt_duplicate_seeds``).
+    salt_duplicate_seeds: bool = True
 
     def __post_init__(self) -> None:
         nested_configs = (
@@ -444,9 +455,14 @@ class DeepSeekR1Qwen14BExecutorConfig:
                 raise TypeError(f"{name} must be exactly {expected_type.__name__}")
         if not isinstance(self.device_sampling_enabled, bool):
             raise TypeError("device_sampling_enabled must be bool")
+        if not isinstance(self.sequential_prefill, bool):
+            raise TypeError("sequential_prefill must be bool")
+        if not isinstance(self.salt_duplicate_seeds, bool):
+            raise TypeError("salt_duplicate_seeds must be bool")
+        validate_prefill_policy(self.sequential_prefill, self.fixed_prefill_batch_sizes)
 
 
-class DeepSeekR1Qwen14BExecutor:
+class DeepSeekR1Qwen14BExecutor(DeviceGrammarExecutorMixin):
     """Compose every runtime owner for one DeepSeek-R1-Distill-Qwen-14B execution lane.
 
     Construction wires one `PrefillRuntime`, `DecodeRuntime`,
@@ -462,6 +478,7 @@ class DeepSeekR1Qwen14BExecutor:
     """
 
     requires_prefill_trace_warmup = True
+    request_state_fields = ("prompt_tokens", "output_tokens", "slot_remap")
 
     def __init__(self, model: Any, runtime_config: Any, config: DeepSeekR1Qwen14BExecutorConfig) -> None:
         if not isinstance(config, DeepSeekR1Qwen14BExecutorConfig):
@@ -497,6 +514,22 @@ class DeepSeekR1Qwen14BExecutor:
             if not callable(is_resolved) or not is_resolved():
                 raise ValueError("model.sampling must have a resolved Sampling1DConfig")
 
+        # The controller owns request-scoped sampling state: per-request seeds for
+        # prefill and decode sampling, and the penalty history.
+        self.sampling_state_controller = (
+            SamplingState1D(
+                sampling,
+                seed_manager_factory=functools.partial(SeedManager1D, salt_duplicate_seeds=config.salt_duplicate_seeds),
+                history_width=int(model.config.max_seq_len),
+            )
+            if config.device_sampling_enabled
+            else None
+        )
+        self.sampling_state = (
+            self.sampling_state_controller.create_state() if self.sampling_state_controller is not None else None
+        )
+        self._request_state_fields = ("prompt_tokens", "output_tokens", "slot_remap")
+
         self.kv_cache_manager = PagedKVCacheManager(model, config.paged_kv_cache)
         self.page_table_layout = self._resolve_page_table_layout()
         self.output_reader = OutputReader(mesh_device)
@@ -510,9 +543,12 @@ class DeepSeekR1Qwen14BExecutor:
                 device_sampling_enabled=config.device_sampling_enabled,
                 can_enable_trace=runtime_config.can_enable_trace,
                 supports_batched_prefill=bool(runtime_config.supports_batched_prefill),
-                disable_batched_prefill=bool(runtime_config.disable_batched_prefill),
+                disable_batched_prefill=bool(runtime_config.disable_batched_prefill) or config.sequential_prefill,
                 max_prefill_batch_size=int(runtime_config.max_prefill_batch_size),
                 batched_prefill_batched_extract=bool(runtime_config.batched_prefill_batched_extract),
+                fixed_prefill_batch_sizes=config.fixed_prefill_batch_sizes,
+                sampling_state_controller=self.sampling_state_controller,
+                sampling_state=self.sampling_state,
             )
         )
         self.decode_runtime = DecodeRuntime(
@@ -523,6 +559,9 @@ class DeepSeekR1Qwen14BExecutor:
                 page_table_layout=self.page_table_layout,
                 device_sampling_enabled=config.device_sampling_enabled,
                 force_greedy_top_k=config.warmup.include_decode_top_k,
+                salt_duplicate_seeds=config.salt_duplicate_seeds,
+                sampling_state_controller=self.sampling_state_controller,
+                sampling_state=self.sampling_state,
             )
         )
         self.program_compiler = ProgramCompiler(mesh_device, lambda: self.kv_cache_manager.bound_context)
@@ -666,6 +705,9 @@ class DeepSeekR1Qwen14BExecutor:
         empty_slots: Sequence[int] | None = None,  # ↓ Lane routing
         kv_cache: Any = None,  # ↓ Borrowed resources
         sampling_params: Any = None,  # ↓ Sampling
+        prompt_tokens: Any = None,  # ↓ Request-owned sampling state
+        output_tokens: Any = None,
+        slot_remap: Any = None,
         execution: EagerExecutor | TracedExecutor | None = None,  # ↓ Internal dispatch
     ) -> None:
         """Compile prefill on the supplied eager or traced execution target."""
@@ -684,6 +726,9 @@ class DeepSeekR1Qwen14BExecutor:
             start_pos=start_pos,
             empty_slots=empty_slots,
             sampling_params=sampling_params,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            slot_remap=slot_remap,
         )
 
     def compile_decode(
@@ -694,7 +739,14 @@ class DeepSeekR1Qwen14BExecutor:
         page_table: torch.Tensor,
         kv_cache: Any = None,  # ↓ Borrowed resources
         sampling_params: Any = None,  # ↓ Sampling
+        prompt_tokens: Any = None,  # ↓ Request-owned sampling state
+        output_tokens: Any = None,
+        slot_remap: Any = None,
         reset_batch: bool = False,  # ↓ State transition
+        reload_inputs: bool | None = None,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
         execution: EagerExecutor | TracedExecutor | None = None,  # ↓ Internal dispatch
     ) -> None:
         """Compile decode on the supplied eager or traced execution target."""
@@ -707,7 +759,14 @@ class DeepSeekR1Qwen14BExecutor:
             start_pos=start_pos,
             page_table=page_table,
             sampling_params=sampling_params,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            slot_remap=slot_remap,
             reset_batch=reset_batch,
+            reload_inputs=reload_inputs,
+            reload_page_table=reload_page_table,
+            reload_sampling_params=reload_sampling_params,
+            reset_sampling_state=reset_sampling_state,
         )
 
     def prefill_forward(
@@ -720,6 +779,9 @@ class DeepSeekR1Qwen14BExecutor:
         empty_slots: Sequence[int] | None = None,  # ↓ Lane routing
         kv_cache: Any = None,  # ↓ Borrowed resources
         sampling_params: Any = None,  # ↓ Sampling
+        prompt_tokens: Any = None,  # ↓ Request-owned sampling state
+        output_tokens: Any = None,
+        slot_remap: Any = None,
         execution: EagerExecutor | TracedExecutor | None = None,  # ↓ Internal dispatch
     ) -> Any:
         """Validate ownership and execute one prefill call."""
@@ -738,6 +800,9 @@ class DeepSeekR1Qwen14BExecutor:
             start_pos=start_pos,
             empty_slots=empty_slots,
             sampling_params=sampling_params,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            slot_remap=slot_remap,
         )
 
     def _resolve_prefill_execution(self, *, tokens, prompt_lens, start_pos, empty_slots):
@@ -768,21 +833,57 @@ class DeepSeekR1Qwen14BExecutor:
         *,
         kv_cache: Any = None,  # ↓ Borrowed resources
         sampling_params: Any = None,  # ↓ Sampling
+        prompt_tokens: Any = None,  # ↓ Request-owned sampling state
+        output_tokens: Any = None,
+        slot_remap: Any = None,
         reset_batch: bool = False,  # ↓ State transition
+        reload_inputs: bool | None = None,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
         read_from_device: bool = True,  # ↓ Output policy
         execution: EagerExecutor | TracedExecutor | None = None,  # ↓ Internal dispatch
+        defer_device_sampling: bool = False,  # ↓ Deferred device sampling
     ) -> Any:
-        """Validate ownership and execute one decode call."""
+        """Validate ownership and execute one decode call.
+
+        With ``defer_device_sampling`` only the model body runs; the returned
+        payload is sampled once by `sample_deferred_decode`.
+        """
 
         self._ensure_active()
         self._validate_bound_cache(kv_cache)
         self._ensure_sampling_for(sampling_params)
+        if defer_device_sampling:
+            return self._defer_decode(
+                execution or self._decode_execution,
+                sampling_params=sampling_params,
+                read_from_device=read_from_device,
+                tokens=tokens,
+                start_pos=start_pos,
+                page_table=page_table,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                slot_remap=slot_remap,
+                reset_batch=reset_batch,
+                reload_inputs=reload_inputs,
+                reload_page_table=reload_page_table,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
         return (execution or self._decode_execution).decode_forward(
             tokens=tokens,
             start_pos=start_pos,
             page_table=page_table,
             sampling_params=sampling_params,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            slot_remap=slot_remap,
             reset_batch=reset_batch,
+            reload_inputs=reload_inputs,
+            reload_page_table=reload_page_table,
+            reload_sampling_params=reload_sampling_params,
+            reset_sampling_state=reset_sampling_state,
             read_from_device=read_from_device,
         )
 
@@ -858,6 +959,7 @@ class DeepSeekR1Qwen14BExecutor:
         num_blocks: int,
         can_sample_on_device: bool,  # ↓ Execution policy
         enable_trace: bool,
+        can_sample_device_grammar: bool = False,
     ) -> None:
         self._ensure_active()
         return self.warmup.warmup_decode(
@@ -866,6 +968,7 @@ class DeepSeekR1Qwen14BExecutor:
             num_blocks=num_blocks,
             can_sample_on_device=can_sample_on_device,
             enable_trace=enable_trace,
+            **(self._grammar_warmup_kwargs() if can_sample_device_grammar else {}),
         )
 
     def cleanup(self) -> None:
@@ -886,6 +989,8 @@ class DeepSeekR1Qwen14BExecutor:
             actions.append(self.trace_compiler.cleanup)
         actions.append(self.program_compiler.cleanup)
         if self.config.device_sampling_enabled:
+            if self.sampling_state_controller is not None:
+                actions.append(lambda: self.sampling_state_controller.release(self.sampling_state))
             actions.append(self.model.sampling.release)
         actions.append(self.kv_cache_manager.release)
 
@@ -918,27 +1023,27 @@ class DeepSeekR1Qwen14BExecutor:
             or self.warmup.config.prime_q128_tile_ends
         ):
             return
-        sampling = SamplingParams(
-            temperature=torch.ones(1),
-            top_k=torch.full((1,), 32, dtype=torch.int32),
-            top_p=torch.full((1,), 0.08),
-        )
         # Without a Q128 trace family the trace pass primes these programs eagerly.
         traced = enable_trace and 128 in self.warmup.config.prefill_trace_sequence_lengths
         execution = self.traced_executor if traced else self.eager_executor
-        for sequence_length in (32, 64, 96):
-            page_table_width = (
-                sequence_length + self.page_table_layout.block_size - 1
-            ) // self.page_table_layout.block_size
-            self.compile_prefill(
-                tokens=torch.zeros((1, sequence_length), dtype=torch.long),
-                page_table=torch.zeros((1, page_table_width), dtype=torch.int32),
-                prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
-                empty_slots=[0],
-                kv_cache=kv_cache,
-                sampling_params=sampling,
-                execution=execution,
-            )
+        for sampling in topk_warmup_sampling_variants(
+            1,
+            penalties=self.warmup.config.penalty_variants,
+            logprobs=self.warmup.config.logprobs_variants,
+        ):
+            for sequence_length in (32, 64, 96):
+                page_table_width = (
+                    sequence_length + self.page_table_layout.block_size - 1
+                ) // self.page_table_layout.block_size
+                self.compile_prefill(
+                    tokens=torch.zeros((1, sequence_length), dtype=torch.long),
+                    page_table=torch.zeros((1, page_table_width), dtype=torch.int32),
+                    prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
+                    empty_slots=[0],
+                    kv_cache=kv_cache,
+                    sampling_params=sampling,
+                    execution=execution,
+                )
         self._q128_topk_tile_ends_warmed.add(enable_trace)
 
     def _resolve_page_table_layout(self) -> PageTableLayout:
@@ -980,6 +1085,9 @@ class DeepSeekR1Qwen14BExecutor:
             disable_batched_prefill=current_prefill.disable_batched_prefill,
             max_prefill_batch_size=current_prefill.max_prefill_batch_size,
             batched_prefill_batched_extract=current_prefill.batched_prefill_batched_extract,
+            fixed_prefill_batch_sizes=current_prefill.fixed_prefill_batch_sizes,
+            sampling_state_controller=current_prefill.sampling_state_controller,
+            sampling_state=current_prefill.sampling_state,
         )
         current_decode = self.decode_runtime.config
         decode_config = DecodeRuntimeConfig.resolve(
@@ -989,6 +1097,9 @@ class DeepSeekR1Qwen14BExecutor:
             page_table_layout=layout,
             device_sampling_enabled=current_decode.device_sampling_enabled,
             force_greedy_top_k=current_decode.force_greedy_top_k,
+            salt_duplicate_seeds=current_decode.salt_duplicate_seeds,
+            sampling_state_controller=current_decode.sampling_state_controller,
+            sampling_state=current_decode.sampling_state,
         )
         warmup_config = WarmupCoordinatorConfig.resolve(
             warmup=self.warmup.config.warmup,

@@ -25,7 +25,8 @@ from tt_transformers.cache_environment import (
 from tt_transformers.device_utils import cleanup_object_graph
 from tt_transformers.llm_runtime.config import PagedKVCacheConfig, TraceConfig, WarmupConfig, fit_paged_kv_num_blocks
 from tt_transformers.llm_runtime.tensor_resources import attach_cleanup_failures
-from tt_transformers.models.executor import ModelExecutor, ModelExecutorConfig
+from tt_transformers.llm_runtime.warmup import topk_warmup_sampling_variants
+from tt_transformers.models.executor import ModelExecutor, ModelExecutorConfig, create_sampling_state
 from tt_transformers.models.qwen3_32b.model import (
     DEFAULT_HF_REVISION,
     QWEN3_32B_ACCURACY,
@@ -37,8 +38,6 @@ from tt_transformers.models.qwen3_32b.model import (
     _slice_last_token_tile,
 )
 from tt_transformers.modules.sampling.sampling_1d import Sampling1D
-from tt_transformers.modules.sampling.sampling_state_1d import SamplingState1D
-from tt_transformers.sampling.sampling_params import SamplingParams
 
 DEFAULT_HF_MODEL = "Qwen/Qwen3-32B"
 
@@ -500,7 +499,9 @@ class Qwen3_32BExecutor:
         if not isinstance(config, Qwen3_32BExecutorConfig):
             raise TypeError("config must be a Qwen3_32BExecutorConfig")
 
-        sampling_state_controller, sampling_state = _create_sampling_state(model, config.device_sampling_enabled)
+        sampling_state_controller, sampling_state = create_sampling_state(
+            model, config.device_sampling_enabled, salt_duplicate_seeds=config.salt_duplicate_seeds
+        )
         trace_capture_prime_sequence_lengths = _resolve_trace_capture_prime_sequence_lengths(
             runtime_config,
             num_devices=int(model.config.mesh_device.get_num_devices()),
@@ -519,19 +520,6 @@ class Qwen3_32BExecutor:
             prefill_warmup=_warmup_q128_around_prefill,
         )
         self._model_executor._q128_topk_tile_ends_warmed = set()
-
-
-def _create_sampling_state(model: Any, enabled: bool) -> tuple[Any, Any]:
-    if not enabled:
-        return None, None
-    sampling = getattr(model, "sampling", None)
-    if not isinstance(sampling, Sampling1D):
-        raise TypeError("device sampling requires model.sampling to be a Sampling1D")
-    is_resolved = getattr(getattr(sampling, "config", None), "is_resolved", None)
-    if not callable(is_resolved) or not is_resolved():
-        raise ValueError("model.sampling must have a resolved Sampling1DConfig")
-    controller = SamplingState1D(sampling)
-    return controller, controller.create_state()
 
 
 def _warmup_q128_around_prefill(
@@ -579,27 +567,27 @@ def _warmup_q128_topk_tile_ends(
         or executor.warmup.config.prime_q128_tile_ends
     ):
         return
-    sampling = SamplingParams(
-        temperature=torch.ones(1),
-        top_k=torch.full((1,), 32, dtype=torch.int32),
-        top_p=torch.full((1,), 0.08),
-    )
     # Without a Q128 trace family the trace pass primes these programs eagerly.
     traced = enable_trace and 128 in executor.warmup.config.prefill_trace_sequence_lengths
     execution = executor.traced_executor if traced else executor.eager_executor
-    for sequence_length in (32, 64, 96):
-        page_table_width = (
-            sequence_length + executor.page_table_layout.block_size - 1
-        ) // executor.page_table_layout.block_size
-        executor.compile_prefill(
-            tokens=torch.zeros((1, sequence_length), dtype=torch.long),
-            page_table=torch.zeros((1, page_table_width), dtype=torch.int32),
-            prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
-            empty_slots=[0],
-            kv_cache=kv_cache,
-            sampling_params=sampling,
-            execution=execution,
-        )
+    for sampling in topk_warmup_sampling_variants(
+        1,
+        penalties=executor.warmup.config.penalty_variants,
+        logprobs=executor.warmup.config.logprobs_variants,
+    ):
+        for sequence_length in (32, 64, 96):
+            page_table_width = (
+                sequence_length + executor.page_table_layout.block_size - 1
+            ) // executor.page_table_layout.block_size
+            executor.compile_prefill(
+                tokens=torch.zeros((1, sequence_length), dtype=torch.long),
+                page_table=torch.zeros((1, page_table_width), dtype=torch.int32),
+                prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
+                empty_slots=[0],
+                kv_cache=kv_cache,
+                sampling_params=sampling,
+                execution=execution,
+            )
     executor._q128_topk_tile_ends_warmed.add(enable_trace)
 
 

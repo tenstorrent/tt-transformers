@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
+import ttnn
 
 from tt_transformers.modules.lazy_buffer import LazyBuffer
 from tt_transformers.modules.sampling.params import PreparedSamplingParams, place_prepared_sampling_params
@@ -75,7 +76,19 @@ class SamplingState1D:
         *,
         penalties_factory: Callable[[Penalties1DConfig], Penalties1D] | None = None,
         seed_manager_factory: Callable[[Any], SeedManager1D] | None = None,
+        history_width: int | None = None,
     ) -> None:
+        """``history_width`` pads every token history the penalty state is rebuilt
+        from to one width. The device programs that build the penalty masks are
+        shaped by that width, so with it they have one shape, which warmup
+        compiles; without it, each new prompt or output length compiles a program
+        when its request is admitted, which a traced runtime must not do after
+        capture. Executors pass the model's maximum sequence length.
+        """
+        if history_width is not None and (
+            not isinstance(history_width, int) or isinstance(history_width, bool) or history_width <= 0
+        ):
+            raise ValueError("history_width must be a positive integer")
         sampling_config = getattr(sampling, "config", None)
         if sampling_config is None:
             raise TypeError("sampling must expose a resolved Sampling1D config")
@@ -91,6 +104,7 @@ class SamplingState1D:
         make_seed_manager = seed_manager_factory or SeedManager1D
 
         self.sampling = sampling
+        self._history_width = history_width
         self.penalties = make_penalties(penalties_config)
         try:
             self.seed_manager = make_seed_manager(sampling_config)
@@ -279,7 +293,11 @@ class SamplingState1D:
 
         self._require_idle(state)
         self._validate_prepared(prepared)
+        unpenalized = {}
         if prepared.penalties_enabled:
+            if _wants_log_probs(prepared):
+                unpenalized = {"log_prob_logits": logits}
+                logits = ttnn.clone(logits)
             logits = self.penalties.decode_forward(logits, state.penalty_params, state.penalty_accumulator)
         output = self.sampling.decode_forward(
             logits,
@@ -289,6 +307,7 @@ class SamplingState1D:
             seeds=self.seed_manager.get_seed_device_buffer() if prepared.sampling_path == "topk" else None,
             tt_out_tok=tt_out_tok,
             enable_log_probs=list(prepared.enable_log_probs),
+            **unpenalized,
         )
         if prepared.penalties_enabled and count_tokens:
             self.penalties.update_output_tokens(state.penalty_accumulator, output[0])
@@ -330,6 +349,106 @@ class SamplingState1D:
         )
         self._synchronize_penalties_and_identity(state, prepared, rebuild_history=True)
         return replace(prepared, slot_remap=None)
+
+    def remap_slots(self, state: SamplingState1DState, remap) -> None:
+        """Move every slot buffer, including state of a dormant sampler.
+
+        Transitions drain previous work. Copy through host memory to keep the
+        captured buffer handles stable and avoid compiling a gather after capture.
+        """
+
+        self._require_idle(state)
+        normalized = tuple(int(slot) for slot in remap)
+        projected_active, _ = self._project_seed_membership(state.seed_state, normalized)
+        moved_sources = {source for target, source in enumerate(normalized) if source != target}
+        moved_targets = {target for target, source in enumerate(normalized) if source != target}
+        cleared = moved_sources - moved_targets
+        values = {}
+        for name in ("prompt_mask", "output_mask", "output_counts", "output_counts_gathered"):
+            specification = getattr(self.penalties.config, name)
+            tensor = _materialize(specification)
+            shards = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(tensor.cpu(blocking=True))]
+            source = shards[0] if name == "output_counts_gathered" else torch.cat(shards, dim=-1)
+            source = source[: len(normalized), : int(self.sampling.config.vocab_size)]
+            moved = source[list(normalized)].clone()
+            if cleared:
+                moved[list(cleared)] = 0
+            values[name] = moved
+        for name in (
+            "presence_penalties",
+            "frequency_penalties",
+            "repetition_penalties",
+            "inverse_repetition_penalties",
+        ):
+            source = getattr(self.penalties.config, name).source
+            values[name] = source[list(normalized)].clone()
+        self.seed_manager.apply_slot_remap(state.seed_state, normalized)
+        for name, source in values.items():
+            self._update_penalty_buffer(name, source)
+        state.active_mask = projected_active
+
+    def reset_decode_state(
+        self, state: SamplingState1DState, prepared: PreparedSamplingParams, *, reload_params: bool
+    ) -> None:
+        """Rebuild history and RNG state without implicitly replacing parameters."""
+
+        self._require_idle(state)
+        self._validate_prepared(prepared)
+        self._validate_prepared_history(prepared)
+        active = self._active_slots(prepared)
+        self.seed_manager.reset_decode(state.seed_state, prepared.seeds, active)
+        if reload_params:
+            self._write_penalty_params(prepared)
+        self._rebuild_penalty_history(
+            state,
+            prompt_tokens=prepared.prompt_tokens,
+            output_tokens=prepared.output_tokens,
+            active_mask=prepared.active_mask,
+        )
+        state.active_mask = prepared.active_mask
+        state.static_identity = self.static_identity(prepared)
+        state.penalty_history_valid = True
+
+    def configure_decode(
+        self,
+        state: SamplingState1DState,
+        prepared: PreparedSamplingParams,
+        *,
+        reload_params: bool,
+    ) -> None:
+        """Select static sampling behavior without rebuilding mutable history."""
+
+        self._require_idle(state)
+        self._validate_prepared(prepared)
+        if state.static_identity is None or not state.penalty_history_valid:
+            raise RuntimeError("sampling state requires reset_sampling_state=True")
+        if state.active_mask != prepared.active_mask:
+            raise RuntimeError("sampling membership changed without reset_sampling_state=True")
+        identity = self.static_identity(prepared)
+        if not reload_params and identity != state.static_identity:
+            raise RuntimeError("sampling parameters changed without reload_sampling_params=True")
+        if reload_params:
+            self.validate_decode_history(state, prepared)
+            self._write_penalty_params(prepared)
+            state.static_identity = identity
+
+    def validate_decode_history(
+        self, state: SamplingState1DState, prepared: PreparedSamplingParams, *, slot_remap=None
+    ) -> None:
+        """Reject parameter changes that require history absent from the trace."""
+
+        if state.static_identity is None:
+            raise RuntimeError("sampling state requires reset_sampling_state=True")
+        if prepared.penalties_enabled and not state.static_identity.penalties_enabled:
+            raise RuntimeError("enabling penalties requires reset_sampling_state=True and token history")
+        previous_repetition = self._current_repetition_values()
+        if slot_remap is not None:
+            previous_repetition = tuple(previous_repetition[int(slot)] for slot in slot_remap)
+        if any(
+            active and previous == 1.0 and current != 1.0
+            for active, previous, current in zip(prepared.active_mask, previous_repetition, prepared.repetition_penalty)
+        ):
+            raise RuntimeError("enabling repetition penalty requires reset_sampling_state=True and prompt history")
 
     def synchronize_decode(
         self,
@@ -561,8 +680,10 @@ class SamplingState1D:
             if state.static_identity != identity:
                 raise RuntimeError("sampling body state does not match its static trace/program identity")
         if prepared.penalties_enabled:
+            # Penalties rewrite the logits they are given. Logprobs come from the
+            # unpenalised logits, so a step that returns them penalises a copy.
             logits = self.penalties.decode_forward(
-                logits,
+                ttnn.clone(logits) if _wants_log_probs(prepared) else logits,
                 state.penalty_params,
                 state.penalty_accumulator,
             )
@@ -611,8 +732,12 @@ class SamplingState1D:
         tt_out_tok=None,
         count_tokens: bool = True,
         advance_seeds: bool = True,
+        apply_grammar: bool = False,
     ):
         """Apply penalties, sample, and update output history in order.
+
+        ``apply_grammar`` blocks the tokens of the sampler's staged grammar mask
+        after penalties and before selection.
 
         Eager compile-only warmups set ``count_tokens=False`` so they do not
         admit a phantom generated token.  Trace capture keeps it true because
@@ -632,6 +757,7 @@ class SamplingState1D:
             positions=positions,
             advance_seeds=advance_seeds,
         )
+        unpenalized = {"log_prob_logits": logits} if prepared.penalties_enabled and _wants_log_probs(prepared) else {}
         try:
             output = self.sampling.decode_forward(
                 penalized_logits,
@@ -641,6 +767,8 @@ class SamplingState1D:
                 seeds=(self.seed_manager.get_seed_device_buffer() if prepared.sampling_path == "topk" else None),
                 tt_out_tok=tt_out_tok,
                 enable_log_probs=list(prepared.enable_log_probs),
+                **unpenalized,
+                **({"apply_grammar": True} if apply_grammar else {}),
             )
         except BaseException:
             self.cancel_sampling(state, sample_id=sample_id)
@@ -842,6 +970,11 @@ class SamplingState1D:
             capacity=capacity,
             active_mask=active_mask,
         )
+        if self._history_width is not None:
+            prompt = _pad_history(prompt, self._history_width, name="prompt_tokens")
+            if output is None:
+                output = torch.full((capacity, 1), -1, dtype=torch.int64)
+            output = _pad_history(output, self._history_width, name="output_tokens")
         self.penalties.init_prompt_penalties(
             state.penalty_params,
             state.penalty_accumulator,
@@ -948,3 +1081,20 @@ def _normalize_prefill_positions(positions: Sequence[int] | None, count: int) ->
     if any(position < 0 for position in values):
         raise ValueError("prefill positions must be nonnegative")
     return values
+
+
+def _pad_history(tokens: torch.Tensor, width: int, *, name: str) -> torch.Tensor:
+    """Right-pad a token history with -1, the penalty ops' empty marker, to ``width``."""
+
+    length = int(tokens.shape[-1])
+    if length > width:
+        raise ValueError(f"{name} holds {length} tokens per row, more than the history width {width}")
+    padded = torch.full((int(tokens.shape[0]), width), -1, dtype=torch.int64)
+    padded[:, :length] = tokens.to(torch.int64)
+    return padded
+
+
+def _wants_log_probs(prepared: PreparedSamplingParams) -> bool:
+    """Whether any row of this step returns logprobs."""
+
+    return any(bool(enabled) for enabled in prepared.enable_log_probs)

@@ -11,6 +11,7 @@ on a concrete model.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -19,10 +20,11 @@ import torch
 
 from tt_transformers.llm_runtime.config import PagedKVCacheConfig, PageTableLayout, TraceConfig, WarmupConfig
 from tt_transformers.llm_runtime.decode import DecodeRuntime, DecodeRuntimeConfig
+from tt_transformers.llm_runtime.device_grammar import DeviceGrammarExecutorMixin
 from tt_transformers.llm_runtime.execution import EagerExecutor, TracedExecutor
 from tt_transformers.llm_runtime.output_reader import OutputReader
 from tt_transformers.llm_runtime.paged_kv_cache import PagedKVCacheManager
-from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig
+from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig, validate_prefill_policy
 from tt_transformers.llm_runtime.prefill.runtime import PrefillRuntime
 from tt_transformers.llm_runtime.program_compiler import ProgramCompiler
 from tt_transformers.llm_runtime.tensor_resources import attach_cleanup_failures
@@ -33,6 +35,8 @@ from tt_transformers.llm_runtime.warmup import (
     resolve_prefill_warmup_seq_lens,
 )
 from tt_transformers.modules.sampling.sampling_1d import Sampling1D
+from tt_transformers.modules.sampling.sampling_state_1d import SamplingState1D
+from tt_transformers.modules.sampling.seed_manager_1d import SeedManager1D
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,24 @@ class ModelExecutorConfig:
     warmup: WarmupConfig
     paged_kv_cache: PagedKVCacheConfig
     device_sampling_enabled: bool
+    # Prefill one sequence per pass. Batched prefill folds several prompts into
+    # one pass whose numerics depend on the wave composition, so the same
+    # prompt can decode differently depending on what it was prefilled with
+    # (https://github.com/tenstorrent/tt-metal/issues/47238). Serving entry
+    # points set this so a request's output does not depend on its neighbours.
+    sequential_prefill: bool = False
+    # Fixed-shape batched prefill, as ``(bucket, F)`` pairs: every uncached wave
+    # at ``bucket`` is padded to exactly ``F`` rows, a lone prompt included, and
+    # every other bucket runs one sequence per pass. A row's numerics then depend
+    # on ``F`` only, never on its neighbours, so serving keeps most of the
+    # batching throughput with outputs that do not depend on other traffic.
+    # Exclusive with ``sequential_prefill``.
+    fixed_prefill_batch_sizes: tuple[tuple[int, int], ...] = ()
+    # Give simultaneous requests that carry the same explicit seed distinct
+    # sampling streams (``SeedManager1D``). Serving entry points turn it off:
+    # there every request is independent, and its stream must depend only on
+    # its own seed, not on an equal-seed request running beside it.
+    salt_duplicate_seeds: bool = True
 
     def __post_init__(self) -> None:
         for name, value, expected_type in (
@@ -54,12 +76,17 @@ class ModelExecutorConfig:
                 raise TypeError(f"{name} must be exactly {expected_type.__name__}")
         if not isinstance(self.device_sampling_enabled, bool):
             raise TypeError("device_sampling_enabled must be bool")
+        if not isinstance(self.sequential_prefill, bool):
+            raise TypeError("sequential_prefill must be bool")
+        if not isinstance(self.salt_duplicate_seeds, bool):
+            raise TypeError("salt_duplicate_seeds must be bool")
+        validate_prefill_policy(self.sequential_prefill, self.fixed_prefill_batch_sizes)
 
 
 PrefillWarmup = Callable[..., None]
 
 
-class ModelExecutor:
+class ModelExecutor(DeviceGrammarExecutorMixin):
     """Compose one model lane from family-neutral runtime owners.
 
     ``prefill_sequence_lengths``, ``disable_batched_prefill``, and
@@ -138,7 +165,7 @@ class ModelExecutor:
             else resolve_prefill_warmup_seq_lens(runtime_config, config.trace)
         )
         resolved_trace_prime_lengths = tuple(trace_capture_prime_sequence_lengths)
-        resolved_disable_batched_prefill = (
+        resolved_disable_batched_prefill = config.sequential_prefill or (
             bool(runtime_config.disable_batched_prefill) if disable_batched_prefill is None else disable_batched_prefill
         )
 
@@ -177,6 +204,7 @@ class ModelExecutor:
                 trace_capture_prime_sequence_lengths=resolved_trace_prime_lengths,
                 sampling_state_controller=sampling_state_controller,
                 sampling_state=sampling_state,
+                fixed_prefill_batch_sizes=config.fixed_prefill_batch_sizes,
             )
         )
         self.decode_runtime = DecodeRuntime(
@@ -187,6 +215,7 @@ class ModelExecutor:
                 page_table_layout=self.page_table_layout,
                 device_sampling_enabled=config.device_sampling_enabled,
                 force_greedy_top_k=config.warmup.include_decode_top_k,
+                salt_duplicate_seeds=config.salt_duplicate_seeds,
                 sampling_state_controller=sampling_state_controller,
                 sampling_state=sampling_state,
             )
@@ -371,6 +400,10 @@ class ModelExecutor:
         output_tokens: Any = None,
         slot_remap: Any = None,
         reset_batch: bool = False,
+        reload_inputs: bool | None = None,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
         execution: EagerExecutor | TracedExecutor | None = None,
     ) -> None:
         """Compile decode on the supplied eager or traced execution target."""
@@ -384,6 +417,7 @@ class ModelExecutor:
             output_tokens=output_tokens,
             slot_remap=slot_remap,
         )
+        request_state["slot_remap"] = slot_remap
         return (execution or self._decode_execution).compile_decode(
             tokens=tokens,
             start_pos=start_pos,
@@ -391,6 +425,10 @@ class ModelExecutor:
             sampling_params=sampling_params,
             **request_state,
             reset_batch=reset_batch,
+            reload_inputs=reload_inputs,
+            reload_page_table=reload_page_table,
+            reload_sampling_params=reload_sampling_params,
+            reset_sampling_state=reset_sampling_state,
         )
 
     def prefill_forward(
@@ -445,10 +483,19 @@ class ModelExecutor:
         output_tokens: Any = None,
         slot_remap: Any = None,
         reset_batch: bool = False,
+        reload_inputs: bool | None = None,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
         read_from_device: bool = True,
         execution: EagerExecutor | TracedExecutor | None = None,
+        defer_device_sampling: bool = False,
     ) -> Any:
-        """Validate ownership and execute one decode call."""
+        """Validate ownership and execute one decode call.
+
+        With ``defer_device_sampling`` only the model body runs; the returned
+        payload is sampled once by `sample_deferred_decode`.
+        """
 
         self._ensure_active()
         self._validate_bound_cache(kv_cache)
@@ -459,6 +506,22 @@ class ModelExecutor:
             output_tokens=output_tokens,
             slot_remap=slot_remap,
         )
+        request_state["slot_remap"] = slot_remap
+        if defer_device_sampling:
+            return self._defer_decode(
+                execution or self._decode_execution,
+                sampling_params=sampling_params,
+                read_from_device=read_from_device,
+                tokens=tokens,
+                start_pos=start_pos,
+                page_table=page_table,
+                **request_state,
+                reset_batch=reset_batch,
+                reload_inputs=reload_inputs,
+                reload_page_table=reload_page_table,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
         return (execution or self._decode_execution).decode_forward(
             tokens=tokens,
             start_pos=start_pos,
@@ -466,6 +529,10 @@ class ModelExecutor:
             sampling_params=sampling_params,
             **request_state,
             reset_batch=reset_batch,
+            reload_inputs=reload_inputs,
+            reload_page_table=reload_page_table,
+            reload_sampling_params=reload_sampling_params,
+            reset_sampling_state=reset_sampling_state,
             read_from_device=read_from_device,
         )
 
@@ -565,6 +632,7 @@ class ModelExecutor:
         num_blocks: int,
         can_sample_on_device: bool,
         enable_trace: bool,
+        can_sample_device_grammar: bool = False,
     ) -> None:
         self._ensure_active()
         return self.warmup.warmup_decode(
@@ -573,6 +641,7 @@ class ModelExecutor:
             num_blocks=num_blocks,
             can_sample_on_device=can_sample_on_device,
             enable_trace=enable_trace,
+            **(self._grammar_warmup_kwargs() if can_sample_device_grammar else {}),
         )
 
     def cleanup(self) -> None:
@@ -640,6 +709,7 @@ class ModelExecutor:
             trace_capture_prime_sequence_lengths=current_prefill.trace_capture_prime_sequence_lengths,
             sampling_state_controller=current_prefill.sampling_state_controller,
             sampling_state=current_prefill.sampling_state,
+            fixed_prefill_batch_sizes=current_prefill.fixed_prefill_batch_sizes,
         )
         current_decode = self.decode_runtime.config
         decode_config = DecodeRuntimeConfig.resolve(
@@ -649,6 +719,7 @@ class ModelExecutor:
             page_table_layout=layout,
             device_sampling_enabled=current_decode.device_sampling_enabled,
             force_greedy_top_k=current_decode.force_greedy_top_k,
+            salt_duplicate_seeds=current_decode.salt_duplicate_seeds,
             sampling_state_controller=current_decode.sampling_state_controller,
             sampling_state=current_decode.sampling_state,
         )
@@ -707,6 +778,29 @@ class ModelExecutor:
             raise RuntimeError(f"{owner_name} is terminal; construct a new executor")
         if self.prefill_runtime.transient_orphan_count or self.decode_runtime.transient_orphan_count:
             raise RuntimeError(f"{owner_name} has unreleased transient resources; clean up this executor")
+
+
+def create_sampling_state(model: Any, enabled: bool, *, salt_duplicate_seeds: bool) -> tuple[Any, Any]:
+    """Build the device sampling controller and its state, or ``(None, None)`` when disabled.
+
+    The controller owns request-scoped sampling state: per-request seeds for
+    prefill and decode sampling, and the penalty history.
+    """
+
+    if not enabled:
+        return None, None
+    sampling = getattr(model, "sampling", None)
+    if not isinstance(sampling, Sampling1D):
+        raise TypeError("device sampling requires model.sampling to be a Sampling1D")
+    is_resolved = getattr(getattr(sampling, "config", None), "is_resolved", None)
+    if not callable(is_resolved) or not is_resolved():
+        raise ValueError("model.sampling must have a resolved Sampling1DConfig")
+    controller = SamplingState1D(
+        sampling,
+        seed_manager_factory=functools.partial(SeedManager1D, salt_duplicate_seeds=salt_duplicate_seeds),
+        history_width=int(model.config.max_seq_len),
+    )
+    return controller, controller.create_state()
 
 
 def _raise_cleanup_failures(failures: list[BaseException], owner: str) -> None:

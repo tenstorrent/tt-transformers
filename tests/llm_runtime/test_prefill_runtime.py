@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import importlib
 import inspect
 import math
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +24,7 @@ import tt_transformers.llm_runtime.prefill.runtime as prefill_module
 import tt_transformers.llm_runtime.prefill.sampling_helpers as sampling_helpers
 import tt_transformers.llm_runtime.tensor_resources as tensor_resources_module
 import tt_transformers.llm_runtime.trace_compiler as trace_compiler_module
-from tt_transformers.llm_runtime.config import PageTableLayout
+from tt_transformers.llm_runtime.config import PageTableLayout, fit_paged_kv_num_blocks
 from tt_transformers.llm_runtime.output_reader import OutputReader
 from tt_transformers.llm_runtime.prefill.config import PrefillRuntimeConfig
 from tt_transformers.llm_runtime.prefill.inputs import PrefillDeviceInputs, PrefillHostInputs, PrefillPositionInputs
@@ -107,6 +109,7 @@ def _runtime(
     batched_prefill_batched_extract=True,
     trace_capture_prime_sequence_lengths=(),
     page_table_layout=None,
+    fixed_prefill_batch_sizes=(),
 ):
     mesh_device = SimpleNamespace(shape=(1, 1))
     config = PrefillRuntimeConfig.resolve(
@@ -132,6 +135,7 @@ def _runtime(
         device_sampling_enabled=device_sampling_enabled,
         can_enable_trace=lambda length, cached: cached == 0 and length in trace_lengths,
         trace_capture_prime_sequence_lengths=trace_capture_prime_sequence_lengths,
+        fixed_prefill_batch_sizes=fixed_prefill_batch_sizes,
     )
     return PrefillRuntime(config)
 
@@ -157,6 +161,7 @@ def _plan(
     disable_batched_prefill=False,
     max_batch_size=32,
     max_prefill_batch_size=8,
+    fixed_prefill_batch_sizes=(),
 ):
     tokens, page_table, prompt_lens, start_pos = _inputs(
         prompt_length=prompt_length,
@@ -179,6 +184,7 @@ def _plan(
         max_prefill_batch_size=max_prefill_batch_size,
         max_actual_page_table_width=256,
         canonical_page_table_width=264,
+        fixed_prefill_batch_sizes=fixed_prefill_batch_sizes,
     )
 
 
@@ -642,6 +648,48 @@ def test_chunk_mapping_uses_absolute_blocks_pads_sentinels_and_stops_after_last_
 
 
 @pytest.mark.host
+def test_near_limit_continuation_checks_only_the_chunks_that_run_against_the_page_table():
+    layout = PageTableLayout.resolve(
+        block_size=32,
+        model_max_sequence_length=16384,
+        physical_num_blocks=4096,
+        max_prefill_chunk_size=2048,
+    )
+    prompt_length, cached_tokens = 16000, 11264
+    tokens, page_table, prompt_lens, start_pos = _inputs(
+        prompt_length=prompt_length,
+        cached_tokens=cached_tokens,
+        page_width=layout.prefill_width,
+    )
+
+    def plan(canonical_page_table_width):
+        return _plan_prefill_requests(
+            tokens=tokens,
+            page_table=page_table,
+            prompt_lens=prompt_lens,
+            empty_slots=(0,),
+            start_pos=start_pos,
+            block_size=32,
+            max_batch_size=32,
+            max_prefill_chunk_size=2048,
+            supports_batched_prefill=True,
+            max_actual_page_table_width=layout.raw_capacity_width,
+            canonical_page_table_width=canonical_page_table_width,
+        )
+
+    # The 4736-token tail pads to 8192, which would end past the table, but the
+    # chunk walk stops at the chunk holding the last token.
+    request = plan(layout.prefill_width)[0]
+    assert cached_tokens + request.padded_sequence_length > layout.prefill_width * 32
+    assert [chunk.chunk_start_idx for chunk in request.chunks] == [11264, 13312, 15360]
+    assert request.chunks[-1].contains_last_token
+    assert request.chunks[-1].chunk_start_idx + request.chunks[-1].chunk_size <= layout.prefill_width * 32
+
+    with pytest.raises(ValueError, match="canonical page-table capacity"):
+        plan(layout.raw_capacity_width)
+
+
+@pytest.mark.host
 def test_regular_page_table_uses_skip_sentinel_for_unallocated_tail():
     request = _plan(prompt_length=80)[0]
 
@@ -1064,6 +1112,179 @@ def test_batched_prefill_active_15_pads_one_whole_wave_to_16():
 
 
 @pytest.mark.host
+def test_fixed_prefill_pads_a_lone_row_to_the_fixed_batch():
+    requests = _plan(prompt_length=80, slots=(0,), fixed_prefill_batch_sizes=((128, 4),))
+
+    assert len(requests) == 1
+    assert requests[0].kind == "batched"
+    assert requests[0].padded_batch_size == 4
+    assert requests[0].source_rows == (0,)
+    assert torch.all(requests[0].tokens[1:] == 0)
+    assert torch.all(requests[0].page_table[1:] == -1)
+
+
+@pytest.mark.host
+def test_fixed_prefill_splits_rows_into_waves_of_exactly_the_fixed_batch():
+    requests = _plan(prompt_length=128, slots=tuple(range(5)), fixed_prefill_batch_sizes=((128, 4),))
+
+    assert [request.kind for request in requests] == ["batched", "batched"]
+    assert [request.padded_batch_size for request in requests] == [4, 4]
+    assert [request.source_rows for request in requests] == [(0, 1, 2, 3), (4,)]
+
+
+@pytest.mark.host
+def test_fixed_prefill_keeps_cached_rows_and_unfixed_buckets_sequential():
+    rows = 4
+    tokens = torch.arange(rows * 1000, dtype=torch.long).reshape(rows, 1000)
+    page_table = torch.arange(rows * 256, dtype=torch.int32).reshape(rows, 256)
+    # Rows 0 and 2 pad to 128 uncached; row 1 pads to 128 behind a cached prefix; row 3 pads to 1024.
+    prompt_lens = torch.tensor([100, 100, 90, 1000], dtype=torch.long)
+    start_pos = torch.tensor([0, 32, 0, 0], dtype=torch.long)
+
+    requests = _plan_prefill_requests(
+        tokens=tokens,
+        page_table=page_table,
+        prompt_lens=prompt_lens,
+        empty_slots=tuple(range(rows)),
+        start_pos=start_pos,
+        block_size=32,
+        max_batch_size=32,
+        max_prefill_chunk_size=2048,
+        supports_batched_prefill=True,
+        max_prefill_batch_size=8,
+        max_actual_page_table_width=256,
+        canonical_page_table_width=264,
+        fixed_prefill_batch_sizes=((128, 4),),
+    )
+
+    assert [(request.kind, request.source_rows, request.padded_batch_size) for request in requests] == [
+        ("batched", (0, 2), 4),
+        ("single", (1,), 1),
+        ("single", (3,), 1),
+    ]
+
+
+@pytest.mark.host
+def test_fixed_prefill_turns_dynamic_batching_off_at_unfixed_buckets():
+    # The dynamic planner would fold these three 1024 rows into one batch-4 wave.
+    dynamic = _plan(prompt_length=1024, slots=(0, 1, 2))
+    fixed = _plan(prompt_length=1024, slots=(0, 1, 2), fixed_prefill_batch_sizes=((128, 4),))
+
+    assert [request.kind for request in dynamic] == ["batched"]
+    assert [request.kind for request in fixed] == ["single", "single", "single"]
+
+
+@pytest.mark.host
+def test_disable_batched_prefill_wins_over_fixed_prefill():
+    requests = _plan(
+        prompt_length=128,
+        slots=(0, 1, 2),
+        disable_batched_prefill=True,
+        fixed_prefill_batch_sizes=((128, 4),),
+    )
+
+    assert [request.kind for request in requests] == ["single", "single", "single"]
+
+
+@pytest.mark.host
+def test_fixed_prefill_signatures_do_not_depend_on_active_rows(monkeypatch):
+    monkeypatch.delenv("DISABLE_BATCHED_PREFILL", raising=False)
+    runtime = _runtime(fixed_prefill_batch_sizes=((128, 4),))
+
+    def prepare(rows):
+        tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=80, rows=rows)
+        return runtime.prepare(
+            tokens=tokens,
+            page_table=page_table,
+            prompt_lens=prompt_lens,
+            start_pos=start_pos,
+            empty_slots=tuple(range(rows)),
+        )
+
+    lone, three = prepare(1), prepare(3)
+
+    assert len(lone) == len(three) == 1
+    assert runtime.config.fixed_prefill_batch_sizes == ((128, 4),)
+    assert lone[0].request.padded_batch_size == three[0].request.padded_batch_size == 4
+    assert lone[0].program_signatures == three[0].program_signatures
+    assert lone[0].trace_signature == three[0].trace_signature
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("pairs", "overrides", "error", "message"),
+    [
+        (((100, 4),), {}, ValueError, "bucket 100 is not a prefill bucket"),
+        (((4096, 4),), {}, ValueError, "bucket 4096 exceeds max_prefill_chunk_size 2048"),
+        (((128, 4), (128, 8)), {}, ValueError, "repeats bucket 128"),
+        (((128, 1),), {}, ValueError, "use sequential prefill"),
+        (((128, 3),), {}, ValueError, "batch 3 must be one of"),
+        (((128, 16),), {}, ValueError, "batch 16 exceeds max_prefill_batch_size 8"),
+        (((128, 4),), {"supports_batched_prefill": False}, ValueError, "supports batched prefill"),
+        (((128, 4),), {"supports_batched_prefill": None}, ValueError, "supports batched prefill"),
+        ([(128, 4)], {}, TypeError, "must be a tuple"),
+        (((128,),), {}, TypeError, "must be a .bucket, batch. pair"),
+    ],
+    ids=(
+        "not-a-bucket",
+        "above-chunk-cap",
+        "duplicate-bucket",
+        "batch-one",
+        "unsupported-batch",
+        "above-model-cap",
+        "no-batched-support",
+        "legacy-batching",
+        "not-a-tuple",
+        "not-a-pair",
+    ),
+)
+def test_fixed_prefill_refuses_unservable_pairs_at_resolve(pairs, overrides, error, message, expect_error):
+    with expect_error(error, message):
+        _runtime(fixed_prefill_batch_sizes=pairs, **overrides)
+
+
+@pytest.mark.host
+def test_fixed_prefill_refuses_pairs_beyond_lane_or_token_limits(expect_error):
+    from tt_transformers.llm_runtime.prefill.config import _validate_fixed_prefill_batch_sizes
+
+    limits = dict(supports_batched_prefill=True, max_prefill_batch_size=32, max_prefill_chunk_size=8192)
+    with expect_error(ValueError, "batch 16 exceeds max_batch_size 8"):
+        _validate_fixed_prefill_batch_sizes(((128, 16),), max_batch_size=8, **limits)
+    with expect_error(ValueError, "folds 131072 tokens per wave"):
+        _validate_fixed_prefill_batch_sizes(((4096, 32),), max_batch_size=32, **limits)
+    _validate_fixed_prefill_batch_sizes(((2048, 32), (128, 16)), max_batch_size=32, **limits)
+
+
+@pytest.mark.host
+def test_fixed_prefill_survives_page_table_layout_replacement():
+    runtime = _runtime(fixed_prefill_batch_sizes=((128, 4),))
+
+    runtime.configure_page_table_layout(
+        PageTableLayout(block_size=32, raw_capacity_width=128, prefill_width=136, decode_width=128)
+    )
+
+    assert runtime.config.fixed_prefill_batch_sizes == ((128, 4),)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("fixed_batch", "lane", "expected"),
+    [
+        (None, 32, (True, ())),
+        (16, 32, (False, ((128, 16),))),
+        (16, 16, (False, ((128, 16),))),
+        (16, 12, (False, ((128, 8),))),
+        (16, 2, (False, ((128, 2),))),
+        (16, 1, (True, ())),
+    ],
+)
+def test_serving_prefill_policy_fits_the_wave_to_the_lane(fixed_batch, lane, expected):
+    from tt_transformers.llm_runtime.prefill.config import serving_prefill_policy
+
+    assert serving_prefill_policy(fixed_batch, lane) == expected
+
+
+@pytest.mark.host
 def test_active_15_and_16_share_complete_program_and_trace_signatures(monkeypatch):
     runtime = _runtime(max_prefill_batch_size=16)
 
@@ -1456,7 +1677,10 @@ def test_q128_single_topk_tile_is_program_material_but_not_trace_material():
 
 
 @pytest.mark.host
-def test_hidden_capture_schema_is_sampling_independent_with_distinct_trace_and_alias_identities():
+def test_sampling_variants_of_one_body_share_a_trace_with_distinct_alias_workspaces():
+    """Sampling runs after the hidden trace replays, so the logits, argmax and
+    top-k variants of one prefill capture the same body. They register one
+    trace identity, and each program alias keeps its own postprocess workspace."""
     runtime = _runtime(allow_force_argmax=True)
     tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=80)
 
@@ -1480,6 +1704,8 @@ def test_hidden_capture_schema_is_sampling_independent_with_distinct_trace_and_a
         "topk",
     }
     assert len({prepared.trace_signature for prepared in (logits, argmax, topk)}) == 3
+    assert len({plan.signature for plan in plans}) == 1
+    assert plans[0].signature.sampling_path == "logits"
     assert len({plan.schema_fingerprint for plan in plans}) == 1
     assert len({plan.workspace_fingerprint for plan in plans}) == 3
     assert all("topk" not in repr(plan.schema_fingerprint) for plan in plans)
@@ -2692,7 +2918,7 @@ def test_trace_capture_uses_hidden_body_without_eager_sequence(monkeypatch):
 
 @pytest.mark.host
 @pytest.mark.parametrize("prompt_length", (80, 700), ids=("q128", "q1024"))
-def test_opt_in_trace_capture_prime_uses_padded_body_and_releases_output(monkeypatch, prompt_length):
+def test_trace_capture_prime_uses_padded_body_and_releases_output(monkeypatch, prompt_length):
     padded_length = 128 if prompt_length <= 128 else 1024
     runtime = _runtime(trace_capture_prime_sequence_lengths=(padded_length,))
     tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=prompt_length, rows=3)
@@ -2726,7 +2952,35 @@ def test_opt_in_trace_capture_prime_uses_padded_body_and_releases_output(monkeyp
 
 
 @pytest.mark.host
-def test_opt_in_trace_capture_prime_does_not_expand_single_request_warmup():
+def test_fixed_prefill_primes_the_capture_of_a_lone_row_wave(monkeypatch):
+    monkeypatch.delenv("DISABLE_BATCHED_PREFILL", raising=False)
+    runtime = _runtime(fixed_prefill_batch_sizes=((128, 4),))
+    tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=80, rows=1)
+    prepared = runtime.prepare(
+        tokens=tokens,
+        page_table=page_table,
+        prompt_lens=prompt_lens,
+        empty_slots=[0],
+        start_pos=start_pos,
+    )[0]
+    seen = []
+    monkeypatch.setattr(
+        runtime,
+        "_run_hidden_body",
+        lambda request, device_inputs, **kwargs: seen.append(kwargs) or "hidden",
+    )
+    monkeypatch.setattr(runtime, "_release_or_retain_transient", lambda value: [])
+
+    plan = runtime.capture_plan(prepared)
+
+    assert prepared.request.source_rows == (0,)
+    assert plan.prime is not None
+    plan.prime(PrefillHiddenPersistentInputs(device_inputs="device-inputs"))
+    assert seen == [{"fill_rows": 4}]
+
+
+@pytest.mark.host
+def test_single_request_capture_also_primes_exact_body():
     runtime = _runtime(trace_capture_prime_sequence_lengths=(128, 1024))
     tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=80, rows=1)
     prepared = runtime.prepare(
@@ -2738,7 +2992,7 @@ def test_opt_in_trace_capture_prime_does_not_expand_single_request_warmup():
     )[0]
 
     assert prepared.request.kind == "single"
-    assert runtime.capture_plan(prepared).prime is None
+    assert runtime.capture_plan(prepared).prime is not None
 
 
 @pytest.mark.host
@@ -2754,10 +3008,7 @@ def test_partial_wave_primes_every_padded_child_program_before_capture(
     padded_rows,
 ):
     padded_length = 128 if prompt_length <= 128 else 1024
-    runtime = _runtime(
-        max_prefill_batch_size=32,
-        trace_capture_prime_sequence_lengths=(padded_length,),
-    )
+    runtime = _runtime(max_prefill_batch_size=32)
     tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=prompt_length, rows=active_rows)
     prepared = runtime.prepare(
         tokens=tokens,
@@ -3158,6 +3409,48 @@ def test_a_prompt_below_an_unaligned_max_seq_len_is_served_at_the_bucket_above_i
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("max_seq_len", [160, 256, 500, 512, 600, 768, 1000])
+def test_every_cached_prefix_plans_inside_the_page_table_below_1024_tokens(max_seq_len):
+    # Below 1024 tokens a 129-token tail already pads to the 1024 bucket, longer
+    # than max_seq_len, and a cached prefix shifts that chunk further along the
+    # page table. The layout the executors resolve must hold every such chunk.
+    layout = PageTableLayout.resolve(
+        block_size=32,
+        model_max_sequence_length=max_seq_len,
+        physical_num_blocks=fit_paged_kv_num_blocks(1, max_seq_len=max_seq_len, block_size=32),
+        max_prefill_chunk_size=min(2048, max_seq_len),
+    )
+    runtime = _runtime(page_table_layout=layout)
+    servable_length = layout.raw_capacity_width * layout.block_size
+    planned_buckets = set()
+    for cached_tokens in range(0, servable_length, layout.block_size):
+        for uncached_length in sorted({1, 128, 129, servable_length - cached_tokens}):
+            if uncached_length > servable_length - cached_tokens:
+                continue
+            tokens, page_table, prompt_lens, start_pos = _inputs(
+                prompt_length=cached_tokens + uncached_length,
+                cached_tokens=cached_tokens,
+                page_width=layout.raw_capacity_width,
+            )
+
+            (prepared,) = runtime.prepare(
+                tokens=tokens, page_table=page_table, prompt_lens=prompt_lens, start_pos=start_pos
+            )
+
+            request = prepared.request
+            assert request.padded_sequence_length == _padded_prefill_length(uncached_length)
+            assert request.page_table_width == layout.prefill_width
+            last_chunk = request.chunks[-1]
+            assert last_chunk.chunk_start_idx + last_chunk.chunk_size <= layout.prefill_width * layout.block_size
+            planned_buckets.add((cached_tokens > 0, request.padded_sequence_length))
+    # A cached prefix leaves room for a 1024-bucket tail once one block plus 129 tokens fit.
+    cached_reaches_1024 = servable_length - layout.block_size > 128
+    assert planned_buckets == {(False, 128), (False, 1024), (True, 128)} | (
+        {(True, 1024)} if cached_reaches_1024 else set()
+    )
+
+
+@pytest.mark.host
 def test_prefill_bucket_ladder_stops_at_the_chunk_cap_and_max_seq_len():
     assert prefill_bucket_ladder(2048, 4096) == (128, 1024, 2048)
     assert prefill_bucket_ladder(4096, 8192) == (128, 1024, 2048, 4096)
@@ -3205,3 +3498,75 @@ def test_eager_degrade_ignores_malformed_request_metadata(warnings_logged):
     runtime = _runtime()
     runtime.note_eager_degrade(tokens=torch.zeros(4, dtype=torch.long))
     assert warnings_logged == []
+
+
+def _returns_hidden_without_slice_guard(function: ast.FunctionDef) -> bool:
+    for node in ast.walk(function):
+        if not isinstance(node, ast.If) or not any(isinstance(stmt, ast.Return) for stmt in node.body):
+            continue
+        names = {child.id for child in ast.walk(node.test) if isinstance(child, ast.Name)}
+        if "get_last_token" in names and "last_token_slice" not in names:
+            return True
+    return False
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    "model_path",
+    sorted((Path(__file__).parents[2] / "src/tt_transformers/models").glob("*/model.py")),
+    ids=lambda path: path.parent.name,
+)
+def test_model_prefill_honours_runtime_last_token_slice(model_path):
+    # The eager chunk body passes get_last_token=-1 with a runtime last_token_slice
+    # and expects last-token logits. A model that returns the full hidden state
+    # whenever get_last_token is -1 hands the collector a hidden-width row.
+    tree = ast.parse(model_path.read_text(encoding="utf-8"))
+    offenders = [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "prefill_forward"
+        and "last_token_slice" in {arg.arg for arg in node.args.args + node.args.kwonlyargs}
+        and _returns_hidden_without_slice_guard(node)
+    ]
+    assert not offenders
+
+
+@pytest.mark.host
+def test_trace_workspace_prime_uses_persistent_output_and_releases_only_transients(monkeypatch):
+    runtime = _runtime()
+    tokens, page_table, prompt_lens, start_pos = _inputs(prompt_length=80)
+    prepared = runtime.prepare(
+        tokens=tokens, page_table=page_table, prompt_lens=prompt_lens, empty_slots=[0], start_pos=start_pos
+    )[0]
+    persistent = PrefillHiddenPersistentInputs(device_inputs="device-inputs")
+    state = PrefillReplayState(position_inputs="positions", kpt=None, sampled_output="persistent-output")
+    events = []
+    monkeypatch.setattr(
+        runtime,
+        "_prepare_sampling_state",
+        lambda value, *, count_tokens: events.append(("sampling", value, count_tokens)),
+    )
+    monkeypatch.setattr(runtime, "_run_hidden_body", lambda *args, **kwargs: "temporary-hidden")
+
+    def finish(value, hidden, workspace):
+        assert value is prepared
+        assert hidden == "temporary-hidden"
+        assert workspace is state
+        return InvocationResult(value="persistent-output", owned=("temporary-logits",))
+
+    monkeypatch.setattr(runtime.trace, "finish", finish)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda _: events.append(("sync",)))
+    monkeypatch.setattr(
+        runtime, "_release_or_retain_transient", lambda values: events.append(("release", values)) or []
+    )
+    plan = runtime.capture_plan(prepared)
+
+    plan.prime_workspace(persistent, state)
+
+    assert events == [
+        ("sampling", prepared, True),
+        ("sync",),
+        ("release", ("temporary-hidden", ("temporary-logits",))),
+        ("sync",),
+    ]

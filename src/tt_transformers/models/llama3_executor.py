@@ -11,7 +11,7 @@ Llama 3 products.  The facades deliberately do not subclass ``ModelExecutor``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
@@ -19,11 +19,9 @@ from typing import Any
 import torch
 
 from tt_transformers.llm_runtime.config import PagedKVCacheConfig
-from tt_transformers.llm_runtime.execution import EagerExecutor, TracedExecutor
-from tt_transformers.models.executor import ModelExecutor, ModelExecutorConfig
+from tt_transformers.llm_runtime.warmup import topk_warmup_sampling_variants
+from tt_transformers.models.executor import ModelExecutor, ModelExecutorConfig, create_sampling_state
 from tt_transformers.modules.sampling.sampling_1d import Sampling1D
-from tt_transformers.modules.sampling.sampling_state_1d import SamplingState1D
-from tt_transformers.sampling.sampling_params import SamplingParams
 
 
 @dataclass(frozen=True)
@@ -173,113 +171,6 @@ def _with_executor_facade(cls):
     return cls
 
 
-class _Llama32RequestSurface:
-    """The pre-history request contract retained by Llama 3.2-1B/3B."""
-
-    def compile_prefill(
-        self,
-        *,
-        tokens: torch.Tensor,
-        page_table: torch.Tensor,
-        prompt_lens: torch.Tensor | None = None,
-        start_pos: torch.Tensor | None = None,
-        empty_slots: Sequence[int] | None = None,
-        kv_cache: Any = None,
-        sampling_params: Any = None,
-        execution: EagerExecutor | TracedExecutor | None = None,
-    ) -> None:
-        return ModelExecutor.compile_prefill(
-            _facade_target(self),
-            tokens=tokens,
-            page_table=page_table,
-            prompt_lens=prompt_lens,
-            start_pos=start_pos,
-            empty_slots=empty_slots,
-            kv_cache=kv_cache,
-            sampling_params=sampling_params,
-            execution=execution,
-        )
-
-    def compile_decode(
-        self,
-        *,
-        tokens: torch.Tensor,
-        start_pos: torch.Tensor,
-        page_table: torch.Tensor,
-        kv_cache: Any = None,
-        sampling_params: Any = None,
-        reset_batch: bool = False,
-        execution: EagerExecutor | TracedExecutor | None = None,
-    ) -> None:
-        return ModelExecutor.compile_decode(
-            _facade_target(self),
-            tokens=tokens,
-            start_pos=start_pos,
-            page_table=page_table,
-            kv_cache=kv_cache,
-            sampling_params=sampling_params,
-            reset_batch=reset_batch,
-            execution=execution,
-        )
-
-    def prefill_forward(
-        self,
-        tokens: torch.Tensor,
-        page_table: torch.Tensor,
-        *,
-        prompt_lens: torch.Tensor | None = None,
-        start_pos: torch.Tensor | None = None,
-        empty_slots: Sequence[int] | None = None,
-        kv_cache: Any = None,
-        sampling_params: Any = None,
-        execution: EagerExecutor | TracedExecutor | None = None,
-    ) -> Any:
-        return ModelExecutor.prefill_forward(
-            _facade_target(self),
-            tokens,
-            page_table,
-            prompt_lens=prompt_lens,
-            start_pos=start_pos,
-            empty_slots=empty_slots,
-            kv_cache=kv_cache,
-            sampling_params=sampling_params,
-            execution=execution,
-        )
-
-    def decode_forward(
-        self,
-        tokens: torch.Tensor,
-        start_pos: torch.Tensor,
-        page_table: torch.Tensor,
-        *,
-        kv_cache: Any = None,
-        sampling_params: Any = None,
-        reset_batch: bool = False,
-        read_from_device: bool = True,
-        execution: EagerExecutor | TracedExecutor | None = None,
-    ) -> Any:
-        return ModelExecutor.decode_forward(
-            _facade_target(self),
-            tokens,
-            start_pos,
-            page_table,
-            kv_cache=kv_cache,
-            sampling_params=sampling_params,
-            reset_batch=reset_batch,
-            read_from_device=read_from_device,
-            execution=execution,
-        )
-
-
-_LLAMA32_REQUEST_SURFACE = ("compile_prefill", "compile_decode", "prefill_forward", "decode_forward")
-
-
-def _with_llama32_request_surface(cls):
-    for name in _LLAMA32_REQUEST_SURFACE:
-        setattr(cls, name, _Llama32RequestSurface.__dict__[name])
-    return cls
-
-
 def _with_q128_warmup_surface(cls):
     def delegated_q128_warmup(
         self,
@@ -300,52 +191,65 @@ def _with_q128_warmup_surface(cls):
 
 
 @_with_executor_facade
-@_with_llama32_request_surface
 @_with_q128_warmup_surface
 class Llama32_1BExecutor:
     """Llama 3.2-1B facade over one family-neutral executor."""
 
     requires_prefill_trace_warmup = True
     _owner_name = "Llama32_1BExecutor"
+    request_state_fields = ("prompt_tokens", "output_tokens", "slot_remap")
 
     def __init__(self, model: Any, runtime_config: Any, config: Llama32_1BExecutorConfig) -> None:
         if not isinstance(config, Llama32_1BExecutorConfig):
             raise TypeError("config must be a Llama32_1BExecutorConfig")
+        sampling_state_controller, sampling_state = create_sampling_state(
+            model, config.device_sampling_enabled, salt_duplicate_seeds=config.salt_duplicate_seeds
+        )
         self._model_executor = ModelExecutor(
             model,
             runtime_config,
             config,
             owner_name="Llama32_1BExecutor",
+            sampling_state_controller=sampling_state_controller,
+            sampling_state=sampling_state,
             sampling_type=Sampling1D,
+            request_state_fields=("prompt_tokens", "output_tokens", "slot_remap"),
             prefill_warmup=_warmup_q128_before_prefill,
         )
         self._model_executor._q128_topk_tile_ends_warmed = set()
 
 
 @_with_executor_facade
-@_with_llama32_request_surface
 @_with_q128_warmup_surface
 class Llama32_3BExecutor:
     """Llama 3.2-3B facade over one family-neutral executor."""
 
     requires_prefill_trace_warmup = True
     _owner_name = "Llama32_3BExecutor"
+    request_state_fields = ("prompt_tokens", "output_tokens", "slot_remap")
 
     def __init__(self, model: Any, runtime_config: Any, config: Llama32_3BExecutorConfig) -> None:
         if not isinstance(config, Llama32_3BExecutorConfig):
             raise TypeError("config must be a Llama32_3BExecutorConfig")
+        sampling_state_controller, sampling_state = create_sampling_state(
+            model, config.device_sampling_enabled, salt_duplicate_seeds=config.salt_duplicate_seeds
+        )
         self._model_executor = ModelExecutor(
             model,
             runtime_config,
             config,
             owner_name="Llama32_3BExecutor",
+            sampling_state_controller=sampling_state_controller,
+            sampling_state=sampling_state,
             sampling_type=Sampling1D,
+            request_state_fields=("prompt_tokens", "output_tokens", "slot_remap"),
             prefill_warmup=_warmup_q128_before_prefill,
         )
         self._model_executor._q128_topk_tile_ends_warmed = set()
 
 
 @_with_executor_facade
+@_with_q128_warmup_surface
 class Llama3Executor:
     """Llama 3.1-8B facade over one family-neutral executor."""
 
@@ -356,7 +260,9 @@ class Llama3Executor:
     def __init__(self, model: Any, runtime_config: Any, config: Llama3ExecutorConfig) -> None:
         if not isinstance(config, Llama3ExecutorConfig):
             raise TypeError("config must be a Llama3ExecutorConfig")
-        sampling_state_controller, sampling_state = _create_sampling_state(model, config.device_sampling_enabled)
+        sampling_state_controller, sampling_state = create_sampling_state(
+            model, config.device_sampling_enabled, salt_duplicate_seeds=config.salt_duplicate_seeds
+        )
         disable_batched_prefill = (
             False
             if config.allow_batched_prefill_with_device_sampling_for_diagnostics
@@ -372,7 +278,9 @@ class Llama3Executor:
             sampling_state=sampling_state,
             sampling_type=Sampling1D,
             request_state_fields=("prompt_tokens", "output_tokens", "slot_remap"),
+            prefill_warmup=_warmup_q128_around_prefill,
         )
+        self._model_executor._q128_topk_tile_ends_warmed = set()
 
 
 @_with_executor_facade
@@ -387,7 +295,9 @@ class Llama33_70BExecutor:
     def __init__(self, model: Any, runtime_config: Any, config: Llama33_70BExecutorConfig) -> None:
         if not isinstance(config, Llama33_70BExecutorConfig):
             raise TypeError("config must be a Llama33_70BExecutorConfig")
-        sampling_state_controller, sampling_state = _create_sampling_state(model, config.device_sampling_enabled)
+        sampling_state_controller, sampling_state = create_sampling_state(
+            model, config.device_sampling_enabled, salt_duplicate_seeds=config.salt_duplicate_seeds
+        )
         self._model_executor = ModelExecutor(
             model,
             runtime_config,
@@ -401,19 +311,6 @@ class Llama33_70BExecutor:
             prefill_warmup=_warmup_q128_around_prefill,
         )
         self._model_executor._q128_topk_tile_ends_warmed = set()
-
-
-def _create_sampling_state(model: Any, enabled: bool) -> tuple[Any, Any]:
-    if not enabled:
-        return None, None
-    sampling = getattr(model, "sampling", None)
-    if not isinstance(sampling, Sampling1D):
-        raise TypeError("device sampling requires model.sampling to be a Sampling1D")
-    is_resolved = getattr(getattr(sampling, "config", None), "is_resolved", None)
-    if not callable(is_resolved) or not is_resolved():
-        raise ValueError("model.sampling must have a resolved Sampling1DConfig")
-    controller = SamplingState1D(sampling)
-    return controller, controller.create_state()
 
 
 def _warmup_q128_before_prefill(
@@ -476,27 +373,27 @@ def _warmup_q128_topk_tile_ends(
         or executor.warmup.config.prime_q128_tile_ends
     ):
         return
-    sampling = SamplingParams(
-        temperature=torch.ones(1),
-        top_k=torch.full((1,), 32, dtype=torch.int32),
-        top_p=torch.full((1,), 0.08),
-    )
     # Without a Q128 trace family the trace pass primes these programs eagerly.
     traced = enable_trace and 128 in executor.warmup.config.prefill_trace_sequence_lengths
     execution = executor.traced_executor if traced else executor.eager_executor
-    for sequence_length in (32, 64, 96):
-        page_table_width = (
-            sequence_length + executor.page_table_layout.block_size - 1
-        ) // executor.page_table_layout.block_size
-        executor.compile_prefill(
-            tokens=torch.zeros((1, sequence_length), dtype=torch.long),
-            page_table=torch.zeros((1, page_table_width), dtype=torch.int32),
-            prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
-            empty_slots=[0],
-            kv_cache=kv_cache,
-            sampling_params=sampling,
-            execution=execution,
-        )
+    for sampling in topk_warmup_sampling_variants(
+        1,
+        penalties=executor.warmup.config.penalty_variants,
+        logprobs=executor.warmup.config.logprobs_variants,
+    ):
+        for sequence_length in (32, 64, 96):
+            page_table_width = (
+                sequence_length + executor.page_table_layout.block_size - 1
+            ) // executor.page_table_layout.block_size
+            executor.compile_prefill(
+                tokens=torch.zeros((1, sequence_length), dtype=torch.long),
+                page_table=torch.zeros((1, page_table_width), dtype=torch.int32),
+                prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
+                empty_slots=[0],
+                kv_cache=kv_cache,
+                sampling_params=sampling,
+                execution=execution,
+            )
     executor._q128_topk_tile_ends_warmed.add(enable_trace)
 
 

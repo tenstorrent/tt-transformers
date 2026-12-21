@@ -84,7 +84,7 @@ def test_model_layer_has_only_the_approved_family_modules_and_readmes() -> None:
     model_directories = sorted(
         path for path in _MODELS_ROOT.iterdir() if path.is_dir() and (path / "model.py").is_file()
     )
-    assert len(model_directories) == 12
+    assert len(model_directories) == 13
     for path in model_directories:
         assert (path / "hf_generator.py").is_file()
         assert (path / "vllm_generator.py").is_file()
@@ -301,6 +301,7 @@ def test_layout_refresh_preserves_owner_and_sampling_state_identity(monkeypatch)
         trace_capture_prime_sequence_lengths=(128,),
         sampling_state_controller=object(),
         sampling_state=state,
+        fixed_prefill_batch_sizes=((128, 4),),
     )
     decode_config = SimpleNamespace(
         lane_capacity=4,
@@ -308,6 +309,7 @@ def test_layout_refresh_preserves_owner_and_sampling_state_identity(monkeypatch)
         force_greedy_top_k=True,
         sampling_state_controller=prefill_config.sampling_state_controller,
         sampling_state=state,
+        salt_duplicate_seeds=False,
     )
     warmup_config = SimpleNamespace(warmup=object(), prefill_sequence_lengths=(128,))
     resolved_prefill = SimpleNamespace(page_table_layout=layout, sampling_state=state)
@@ -338,10 +340,12 @@ def test_layout_refresh_preserves_owner_and_sampling_state_identity(monkeypatch)
     assert target.prefill_runtime.config.sampling_state is state
     assert target.decode_runtime.config.sampling_state is state
     assert prefill_resolve.call_args.kwargs["trace_capture_prime_sequence_lengths"] == (128,)
+    assert prefill_resolve.call_args.kwargs["fixed_prefill_batch_sizes"] == ((128, 4),)
     assert prefill_resolve.call_args.kwargs["sampling_state_controller"] is prefill_config.sampling_state_controller
     assert prefill_resolve.call_args.kwargs["sampling_state"] is state
     assert decode_resolve.call_args.kwargs["sampling_state_controller"] is prefill_config.sampling_state_controller
     assert decode_resolve.call_args.kwargs["sampling_state"] is state
+    assert decode_resolve.call_args.kwargs["salt_duplicate_seeds"] is False
 
 
 @pytest.mark.host

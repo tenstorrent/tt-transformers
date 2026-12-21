@@ -38,6 +38,7 @@ MODEL_FAMILIES = (
     "qwen25_coder_32b",
     "qwen2_7b",
     "qwen3_32b",
+    "qwen3_coder_30b_a3b",
 )
 REQUIRED_MODULES = (
     "tt_transformers",
@@ -46,6 +47,7 @@ REQUIRED_MODULES = (
     "tt_transformers.device_utils",
     "tt_transformers.mesh_utils",
     "tt_transformers.tensor_utils",
+    "tt_transformers.vllm_registry",
     "tt_transformers.modules",
     "tt_transformers.modules.attention.attention_1d",
     "tt_transformers.modules.embedding.embedding_1d",

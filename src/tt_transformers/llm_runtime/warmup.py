@@ -32,6 +32,9 @@ class WarmupCase:
     sequence_length: int | None
     sampling_path: str
     cached_tokens: int = 0
+    penalties: bool = False
+    logprobs: bool = False
+    grammar: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,19 @@ class WarmupCoordinatorConfig:
     eager_plan: WarmupPlan
     sampled_plan: WarmupPlan
     prefill_trace_sequence_lengths: tuple[int, ...]  # Plan lengths whose first invocation has a trace family.
+    # Whether the sampled plan carries penalised twins: only a runtime that owns
+    # device penalty state applies them; elsewhere penalised requests sample on host.
+    penalty_variants: bool = True
+    # The prefill runtime never folds prompts into one pass (its resolved
+    # ``disable_batched_prefill``), so only batch 1 is warmed unless fixed
+    # waves are set: see `_build_plan`.
+    sequential_prefill: bool = False
+    # Whether sampled prefill also warms its logprobs variants: only meshes that
+    # compute logprobs on device (8 or 32 chips) serve a logprobs request there.
+    logprobs_variants: bool = False
+    # The prefill runtime's fixed ``(bucket, F)`` waves. Non-empty replaces the
+    # configured batch ladder: see `_build_plan`.
+    fixed_prefill_batch_sizes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.warmup, WarmupConfig):
@@ -98,11 +114,16 @@ class WarmupCoordinatorConfig:
             "prime_q128_tile_ends",
             "prefill_trace_enabled",
             "decode_trace_enabled",
+            "penalty_variants",
+            "sequential_prefill",
+            "logprobs_variants",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be bool")
         if not self.device_sampling_enabled and self.allow_force_argmax:
             raise ValueError("force-argmax capability requires device sampling")
+        if self.penalty_variants and not self.device_sampling_enabled:
+            raise ValueError("penalty variants require device sampling")
         if self.prime_q128_tile_ends is not (self.device_sampling_enabled and self.lane_batch_size >= 32):
             raise ValueError("prime_q128_tile_ends must match resolved sampling and lane capabilities")
         if not isinstance(self.page_table_layout_ceiling, PageTableLayout):
@@ -123,6 +144,9 @@ class WarmupCoordinatorConfig:
             lane_batch_size=self.lane_batch_size,
             allow_force_argmax=self.allow_force_argmax,
             can_sample_on_device=False,
+            sequential_prefill=self.sequential_prefill,
+            fixed_prefill_batch_sizes=self.fixed_prefill_batch_sizes,
+            logprobs_variants=self.logprobs_variants,
         )
         expected_sampled = _build_plan(
             warmup=self.warmup,
@@ -131,6 +155,10 @@ class WarmupCoordinatorConfig:
             lane_batch_size=self.lane_batch_size,
             allow_force_argmax=self.allow_force_argmax,
             can_sample_on_device=True,
+            penalty_variants=self.penalty_variants,
+            sequential_prefill=self.sequential_prefill,
+            fixed_prefill_batch_sizes=self.fixed_prefill_batch_sizes,
+            logprobs_variants=self.logprobs_variants,
         )
         if self.eager_plan != expected_eager or self.sampled_plan != expected_sampled:
             raise ValueError("warmup plans must match resolved policy and geometry")
@@ -189,6 +217,9 @@ class WarmupCoordinatorConfig:
         device_sampling_enabled = prefill.device_sampling_enabled
         allow_force_argmax = prefill.allow_force_argmax
         prime_q128_tile_ends = device_sampling_enabled and lane_batch_size >= 32
+        penalty_variants = device_sampling_enabled and prefill.sampling_state_controller is not None
+        sequential_prefill = prefill.disable_batched_prefill
+        logprobs_variants = device_sampling_enabled and decode.num_devices in (8, 32)
         eager_plan = _build_plan(
             warmup=warmup,
             layout=prefill.page_table_layout,
@@ -196,6 +227,9 @@ class WarmupCoordinatorConfig:
             lane_batch_size=lane_batch_size,
             allow_force_argmax=allow_force_argmax,
             can_sample_on_device=False,
+            sequential_prefill=sequential_prefill,
+            fixed_prefill_batch_sizes=prefill.fixed_prefill_batch_sizes,
+            logprobs_variants=logprobs_variants,
         )
         sampled_plan = _build_plan(
             warmup=warmup,
@@ -204,6 +238,10 @@ class WarmupCoordinatorConfig:
             lane_batch_size=lane_batch_size,
             allow_force_argmax=allow_force_argmax,
             can_sample_on_device=True,
+            penalty_variants=penalty_variants,
+            sequential_prefill=sequential_prefill,
+            fixed_prefill_batch_sizes=prefill.fixed_prefill_batch_sizes,
+            logprobs_variants=logprobs_variants,
         )
         return cls(
             warmup=warmup,
@@ -220,6 +258,10 @@ class WarmupCoordinatorConfig:
             sampled_plan=sampled_plan,
             prefill_trace_sequence_lengths=prefill_trace_sequence_lengths,
             page_table_layout_ceiling=prefill.page_table_layout_ceiling,
+            penalty_variants=penalty_variants,
+            sequential_prefill=sequential_prefill,
+            fixed_prefill_batch_sizes=prefill.fixed_prefill_batch_sizes,
+            logprobs_variants=logprobs_variants,
         )
 
     def with_page_table_layout(self, layout: PageTableLayout) -> WarmupCoordinatorConfig:
@@ -246,6 +288,9 @@ class WarmupCoordinatorConfig:
                 lane_batch_size=self.lane_batch_size,
                 allow_force_argmax=self.allow_force_argmax,
                 can_sample_on_device=False,
+                sequential_prefill=self.sequential_prefill,
+                fixed_prefill_batch_sizes=self.fixed_prefill_batch_sizes,
+                logprobs_variants=self.logprobs_variants,
             ),
             sampled_plan=_build_plan(
                 warmup=self.warmup,
@@ -254,6 +299,10 @@ class WarmupCoordinatorConfig:
                 lane_batch_size=self.lane_batch_size,
                 allow_force_argmax=self.allow_force_argmax,
                 can_sample_on_device=True,
+                penalty_variants=self.penalty_variants,
+                sequential_prefill=self.sequential_prefill,
+                fixed_prefill_batch_sizes=self.fixed_prefill_batch_sizes,
+                logprobs_variants=self.logprobs_variants,
             ),
         )
 
@@ -300,6 +349,10 @@ class WarmupCoordinator:
             or decode_config.device_sampling_enabled is not config.device_sampling_enabled
         ):
             raise ValueError("execution runtimes must use the warmup config sampling policy")
+        if prefill_config.disable_batched_prefill is not config.sequential_prefill:
+            raise ValueError("execution runtimes must use the warmup config prefill batching policy")
+        if prefill_config.fixed_prefill_batch_sizes != config.fixed_prefill_batch_sizes:
+            raise ValueError("execution runtimes must use the warmup config fixed prefill batch sizes")
         if not callable(ensure_sampling_buffers):
             raise TypeError("ensure_sampling_buffers must be callable")
         if not callable(validate_bound_cache):
@@ -322,7 +375,6 @@ class WarmupCoordinator:
         self._capture_deferred = False
         self._capture_pending = False
         self._pending_manifest: CoverageManifest | None = None
-        self._prefill_trace_postprocess_primed = False
         self._configuration_sealed = False
 
     # Public API
@@ -435,11 +487,7 @@ class WarmupCoordinator:
             destination = self._trace_registered if traced else self._eager
             if case in destination:
                 continue
-            sampling = None
-            if case.sampling_path == "argmax":
-                sampling = _greedy_sampling_params(case.batch_size)
-            elif case.sampling_path == "topk":
-                sampling = _topk_sampling_params(case.batch_size)
+            sampling = _warmup_sampling_params(case, case.batch_size)
             actual_uncached_lengths = (min(int(case.sequence_length), servable_length - case.cached_tokens),)
             if (
                 case.batch_size == 1
@@ -484,8 +532,15 @@ class WarmupCoordinator:
         num_blocks: int,
         can_sample_on_device: bool,  # ↓ Execution policy
         enable_trace: bool,
+        can_sample_device_grammar: bool = False,
     ) -> None:
-        """Compile decode coverage and capture once prefill coverage is ready."""
+        """Compile decode coverage and capture once prefill coverage is ready.
+
+        ``can_sample_device_grammar`` also compiles a grammar-masked twin of
+        every device-sampled case except logprobs ones, which grammar sampling
+        does not support. The twins prime with the all-allowed mask
+        ``enable_device_grammar`` staged.
+        """
 
         self._validate_hints("decode", enable_trace, can_sample_on_device)
         self._validate_bound_cache(kv_cache)
@@ -501,20 +556,20 @@ class WarmupCoordinator:
             self._ensure_sampling_buffers()
         plan = self._plan(can_sample_on_device=can_sample_on_device)
         destination = self._trace_registered if enable_trace else self._eager
-        for case in plan.decode:
+        cases = plan.decode
+        if can_sample_device_grammar and can_sample_on_device:
+            cases += grammar_warmup_cases(plan.decode)
+        for case in cases:
             if case in destination:
                 continue
-            sampling = None
-            if case.sampling_path == "argmax":
-                sampling = _greedy_sampling_params(lane_batch)
-            elif case.sampling_path == "topk":
-                sampling = _topk_sampling_params(lane_batch)
+            sampling = _warmup_sampling_params(case, lane_batch)
             compile_target = self.execution if enable_trace else self.eager
             program = compile_target.compile_decode(
                 tokens=torch.zeros(lane_batch, dtype=torch.long),
                 start_pos=torch.zeros(lane_batch, dtype=torch.long),
                 page_table=torch.zeros((lane_batch, int(num_blocks)), dtype=torch.int32),
                 sampling_params=sampling,
+                **({"grammar": True} if case.grammar else {}),
             )
             self._record_required_programs(program, traced=enable_trace)
             if not enable_trace:
@@ -532,6 +587,13 @@ class WarmupCoordinator:
     def _maybe_capture(self) -> None:
         if self.trace_compiler is None or self._captured:
             return
+        for operation in ("prefill", "decode"):
+            can_sample = self._sampling_decisions.get(operation)
+            if can_sample is None:
+                return
+            required = set(getattr(self._plan(can_sample_on_device=can_sample), operation))
+            if not required.issubset(self._eager | self._trace_registered):
+                return
         required_trace: set[WarmupCase] = set()
         if self.config.prefill_trace_enabled:
             prefill_decision = self._trace_decisions.get("prefill")
@@ -577,7 +639,6 @@ class WarmupCoordinator:
         self._captured = True
         self._coverage_manifest = manifest
         self._log_prefill_coverage()
-        self._prime_prefill_trace_postprocess()
 
     def _log_prefill_coverage(self) -> None:
         lengths = tuple(sorted(self.config.prefill_sequence_lengths))
@@ -599,30 +660,6 @@ class WarmupCoordinator:
         self._required_program_keys.update(keys)
         if traced:
             self._required_trace_program_keys.update(keys)
-
-    def _prime_prefill_trace_postprocess(self) -> None:
-        if (
-            self._prefill_trace_postprocess_primed
-            or self._trace_decisions.get("prefill") is False
-            or not self.config.prefill_trace_enabled
-        ):
-            return
-        prefill_can_sample = self._sampling_decisions.get("prefill", self.config.device_sampling_enabled)
-        traced_lengths = self.config.prefill_trace_sequence_lengths
-        if not prefill_can_sample or not self.config.allow_force_argmax or not traced_lengths:
-            self._prefill_trace_postprocess_primed = True
-            return
-        sequence_length = 128 if 128 in traced_lengths else int(traced_lengths[0])
-        width = _ceil_div(sequence_length, self.config.page_table_layout.block_size)
-        self.execution.prefill_forward(
-            tokens=torch.zeros((1, sequence_length), dtype=torch.long),
-            page_table=torch.zeros((1, width), dtype=torch.int32),
-            prompt_lens=torch.full((1,), sequence_length, dtype=torch.long),
-            empty_slots=[0],
-            start_pos=None,
-            sampling_params=_greedy_sampling_params(1),
-        )
-        self._prefill_trace_postprocess_primed = True
 
     def _validate_hints(self, operation: str, enable_trace: bool, can_sample_on_device: bool) -> None:
         trace_enabled = (
@@ -767,13 +804,33 @@ def _build_plan(
     lane_batch_size: int,
     allow_force_argmax: bool,
     can_sample_on_device: bool,
+    penalty_variants: bool = True,
+    sequential_prefill: bool = False,
+    fixed_prefill_batch_sizes: tuple[tuple[int, int], ...] = (),
+    logprobs_variants: bool = False,
 ) -> WarmupPlan:
     sampling_paths = ["logits"]
     if can_sample_on_device:
         sampling_paths.append("topk")
+    fixed_batches = dict(fixed_prefill_batch_sizes)
     prefill = []
     for sequence_length in prefill_sequence_lengths:
-        batches = warmup.prefill_batch_sizes if sequence_length == 128 else (1,)
+        if fixed_batches:
+            # Fixed-shape prefill runs batch 1 or exactly F at a bucket, never
+            # another size, so this is the whole batch axis. Batch 1 stays in the
+            # ladder for the sequential escape hatches; with fixed shape active
+            # an uncached batch-1 case plans to the F wave, so it adds nothing.
+            # F goes first: the lone row compiles the same program but fills only
+            # row 0's KV, so after it the full wave is skipped, and under eager
+            # prefill rows 1..F-1 would first compile on a served wave.
+            fixed_batch = fixed_batches.get(sequence_length)
+            batches: tuple[int, ...] = (1,) if fixed_batch is None else (fixed_batch, 1)
+        elif sequential_prefill:
+            # A runtime that never folds prompts runs every prefill at batch 1;
+            # the batch ladder would only compile programs nothing invokes.
+            batches = (1,)
+        else:
+            batches = warmup.prefill_batch_sizes if sequence_length == 128 else (1,)
         for batch_size in batches:
             if batch_size <= lane_batch_size:
                 batch_sampling_paths = sampling_paths + (
@@ -808,8 +865,55 @@ def _build_plan(
             decode_paths.append("argmax")
         if not allow_force_argmax or warmup.include_decode_top_k:
             decode_paths.append("topk")
-    decode = tuple(WarmupCase("decode", lane_batch_size, None, sampling_path) for sampling_path in decode_paths)
-    return WarmupPlan(tuple(prefill), decode)
+    decode = [WarmupCase("decode", lane_batch_size, None, sampling_path) for sampling_path in decode_paths]
+    # A request with any presence, frequency or repetition penalty selects its
+    # own program variant, and decode trace, on whichever sampling path it takes.
+    # Activation forbids compiling one later, so warm a penalised twin of every
+    # sampled case: otherwise the first penalised request fails, and a
+    # checkpoint whose generation config sets a penalty fails every request.
+    # A runtime without device penalty state never receives a penalised request.
+    for bucket, fixed_batch in fixed_prefill_batch_sizes:
+        if bucket in prefill_sequence_lengths and not any(
+            case.sequence_length == bucket and case.batch_size == fixed_batch for case in prefill
+        ):
+            raise ValueError(
+                f"fixed prefill batch {fixed_batch} at bucket {bucket} exceeds lane batch size {lane_batch_size}"
+            )
+    if penalty_variants:
+        prefill += [replace(case, penalties=True) for case in prefill if case.sampling_path != "logits"]
+        decode += [replace(case, penalties=True) for case in decode if case.sampling_path != "logits"]
+    # Prefill samples eagerly after its hidden trace replays, so each logprobs
+    # variant is one more eager program, warmed here so that activation does not
+    # meet it later. Decode replays one sampling tail after its shared model
+    # body, so each decode logprobs variant is one more tail trace, not another
+    # body. A logprobs request always samples on the top-k path, so argmax has
+    # no logprobs variant; with penalties that bounds a sampled case at six
+    # variants.
+    if logprobs_variants:
+        prefill += [replace(case, logprobs=True) for case in prefill if case.sampling_path == "topk"]
+        decode += [replace(case, logprobs=True) for case in decode if case.sampling_path == "topk"]
+    return WarmupPlan(tuple(prefill), tuple(decode))
+
+
+def grammar_warmup_cases(decode: tuple[WarmupCase, ...]) -> tuple[WarmupCase, ...]:
+    """Grammar-masked twins of the device-sampled decode cases; none for logprobs."""
+
+    return tuple(
+        replace(case, grammar=True)
+        for case in decode
+        if case.sampling_path != "logits" and not case.logprobs and not case.grammar
+    )
+
+
+def _warmup_sampling_params(case: WarmupCase, batch_size: int) -> SamplingParams | None:
+    if case.sampling_path == "argmax":
+        params = _greedy_sampling_params(batch_size)
+    elif case.sampling_path == "topk":
+        params = _topk_sampling_params(batch_size)
+    else:
+        return None
+    params = _with_penalties(params, batch_size) if case.penalties else params
+    return replace(params, enable_log_probs=True) if case.logprobs else params
 
 
 def _greedy_sampling_params(batch_size: int) -> SamplingParams:
@@ -826,6 +930,33 @@ def _topk_sampling_params(batch_size: int) -> SamplingParams:
         top_k=torch.full((batch_size,), 32, dtype=torch.int32),
         top_p=torch.full((batch_size,), 0.08),
     )
+
+
+def _with_penalties(params: SamplingParams, batch_size: int) -> SamplingParams:
+    # The penalised program applies every penalty kind from device buffers, so
+    # any nonzero penalty builds it. Repetition stays at 1.0: setting it needs a
+    # prompt history, and warmup has none.
+    return replace(
+        params,
+        presence_penalty=torch.full((batch_size,), 1.2),
+        frequency_penalty=torch.full((batch_size,), 1.2),
+    )
+
+
+def topk_warmup_sampling_variants(
+    batch_size: int, *, penalties: bool = True, logprobs: bool = False
+) -> tuple[SamplingParams, ...]:
+    """Return the top-k sampling variants warmup compiles.
+
+    Plain, then penalised if enabled, then the logprobs variant of each if
+    logprobs run on device: the same cross `_build_plan` warms.
+    """
+
+    plain = _topk_sampling_params(batch_size)
+    variants = (plain, _with_penalties(plain, batch_size)) if penalties else (plain,)
+    if logprobs:
+        variants += tuple(replace(params, enable_log_probs=True) for params in variants)
+    return variants
 
 
 def _ceil_div(value: int, divisor: int) -> int:

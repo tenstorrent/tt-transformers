@@ -11,6 +11,7 @@ layering and resource ownership principles.
 | Package | Responsibility | Use it when |
 |---|---|---|
 | [`modules`](modules/README.md) | Attention, embedding, LM-head, MLP, RMSNorm, RoPE, device sampling, lazy tensors, and collectives. | Building or tuning reusable tensor operations. |
+| [`ops`](ops/) | Device operations TTNN does not provide, as `ttnn.generic_op` launchers over kernels shipped in the package, grouped by function (`ops/moe`: `FusedMoEDecode`, the one-token fused MoE decode on Blackhole; `ops/sampling`: `RowsTopK`, a decode top-k over the live rows on Blackhole). | A module or model needs an operation TTNN lacks. |
 | [`sampling`](sampling/README.md) | Model-neutral sampling parameters, penalties, log-probabilities, generation, and seed utilities. | Sharing sampling behavior across models. |
 | [`llm_runtime`](llm_runtime/README.md) | Prefill/decode planning, KV-cache coordination, program and trace compilation, output ownership, warmup, and cleanup. | Managing execution and resources across inference calls. |
 | [`models`](models/README.md) | Checkpoint adaptation, model-specific tensor layouts, executor policy, and generator interfaces. | Composing the shared layers for a particular model. |
@@ -30,6 +31,16 @@ interface. Both entry points reuse the shared Llama-family execution policy
 and runtime owners. See the [model guide](models/README.md#model-package-layout)
 for the common file layout and the [prefill guide](llm_runtime/prefill/README.md)
 for execution planning.
+
+The vLLM TT plugin reaches those interfaces through
+[`vllm_registry.py`](vllm_registry.py): one class per text architecture
+(`LlamaForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM`,
+`MistralForCausalLM`, `Phi3ForCausalLM`), registered by dotted path. Each
+selects the model package by the checkpoint's exact Hugging Face id when the
+model loads and returns that package's `vllm_generator.py` instance. A
+checkpoint not listed there is rejected with the supported ids. The class
+names are a stable interface; adding a model package means adding its row to
+that module.
 
 Repository `examples/<model>/demo.py` demonstrates the public loading,
 chat-template tokenization, `.generate()`, decoding, and cleanup flow. Its
