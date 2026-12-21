@@ -251,6 +251,12 @@ class _Llama31_8BArchitectureProfile:
     enable_minimal_qkv: bool
     enable_minimal_ff2: bool
     lm_head_max_columns_per_device: int | None
+    use_two_decode_readers: bool = False
+
+    def decode_projection_workers(self, n: int, dram_grid_width: int) -> int:
+        # Split the padded weight shard evenly between readers (tt-metal#55080).
+        shard_tiles = math.ceil(n / (ttnn.TILE_SIZE * dram_grid_width))
+        return 2 if self.use_two_decode_readers and shard_tiles % 2 == 0 else 1
 
 
 def _resolve_llama31_8b_architecture_profile(
@@ -291,6 +297,7 @@ def _resolve_llama31_8b_architecture_profile(
             attention_decode_transformation_core_grid=ttnn.CoreCoord(8, 8),
             enable_minimal_qkv=True,
             enable_minimal_ff2=True,
+            use_two_decode_readers=device_name == "P150" and _base_model_name(model_name) == "Llama-3.1-8B",
             lm_head_max_columns_per_device={
                 "P100": 16032,
                 "P150": 16032,
@@ -1142,7 +1149,7 @@ def build_llama3_transformer_1d_config(
         shard_spec = ttnn.ShardSpec(grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR)
         return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
-    def dram_matmul_config(m, k, n, num_cores=None, fused_activation=None):
+    def dram_matmul_config(m, k, n, num_cores=None, fused_activation=None, *, lm_head=False):
         if num_cores is None:
             num_cores = dram_shard_core_grid_for_k_and_n(k, n).num_cores
         return ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
@@ -1150,6 +1157,9 @@ def build_llama3_transformer_1d_config(
             per_core_M=math.ceil(m / ttnn.TILE_SIZE),
             per_core_N=math.ceil(n / (ttnn.TILE_SIZE * num_cores)),
             fused_activation=fused_activation,
+            num_workers_per_dram_bank=1
+            if lm_head
+            else architecture_profile.decode_projection_workers(n, dram_grid_size.x),
         )
 
     def create_sharded_norm_config(grid):
@@ -1568,6 +1578,11 @@ def build_llama3_transformer_1d_config(
             wqkv_dtype=wqkv_dtype,
             wo_dtype=wo_dtype,
             activation_dtype=activation_dtype,
+            decode_xqkv_prg_config=(
+                dram_matmul_config(tile_padded_batch_rows, dim, qkv_size // num_devices, attn_input_grid.num_cores)
+                if architecture_profile.use_two_decode_readers
+                else None
+            ),
             decode_sdpa_prg_config=model_config.get("SDPA_DECODE_PROGCFG"),
             decode_attn_output_prg_config=model_config.get("ATTN_OUTPUT_PROGCFG"),
             decode_residual_memcfg=model_config.get("DECODE_RESIDUAL_MEMCFG"),
@@ -1774,7 +1789,9 @@ def build_llama3_transformer_1d_config(
             dim=dim,
             max_batch_size=max_batch_size,
             program_configs=[
-                dram_matmul_config(lm_head_tile_padded_batch_rows, dim, split_size, lm_head_core_grid.num_cores)
+                dram_matmul_config(
+                    lm_head_tile_padded_batch_rows, dim, split_size, lm_head_core_grid.num_cores, lm_head=True
+                )
                 for split_size in split_sizes
             ],
             output_split_sizes=split_sizes,
