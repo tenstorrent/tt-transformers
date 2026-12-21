@@ -146,6 +146,34 @@ def test_blackhole_p150x4_profile_semantic_snapshot():
 @pytest.mark.host
 @pytest.mark.model
 @pytest.mark.parametrize(
+    ("device_name", "model_name", "expected"),
+    [
+        ("P150", "Llama-3.1-8B", 2),
+        ("P150", "Llama-3.1-8B-Instruct", 2),
+        ("P150", "Llama-3.2-3B", 1),
+        ("P150x4", "Llama-3.1-8B", 1),
+        ("P100", "Llama-3.1-8B", 1),
+    ],
+)
+def test_decode_projection_workers(device_name, model_name, expected):
+    banks = 7 if device_name == "P100" else 8
+    profile = _resolve_llama31_8b_architecture_profile(
+        arch=ttnn.device.Arch.BLACKHOLE,
+        cluster_type=ttnn.cluster.ClusterType.P150_X4,
+        device_name=device_name,
+        model_name=model_name,
+        dram_grid_width=banks,
+    )
+
+    for n in (6144, 4096, 14336):  # QKV, WO/W2, W1/W3
+        assert profile.decode_projection_workers(n, banks) == expected
+    # One extra column pads the 16-tile P150 shard to 17 tiles.
+    assert profile.decode_projection_workers(4097, banks) == 1
+
+
+@pytest.mark.host
+@pytest.mark.model
+@pytest.mark.parametrize(
     ("arch", "cluster_type", "device_name", "num_devices", "expected"),
     [
         (ttnn.device.Arch.BLACKHOLE, ttnn.cluster.ClusterType.P150_X4, "P150", 1, False),
